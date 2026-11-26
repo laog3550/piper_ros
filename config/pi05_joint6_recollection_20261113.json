@@ -1,0 +1,56 @@
+{
+  "schema_version": "piper_joint6_recollection_plan/1",
+  "name": "joint6_coverage_20261113_v1",
+  "status": "planned_pending_human_demonstrations",
+  "skill": "pick_and_place_banana_in_box",
+  "arm_mode": "LEFT",
+  "raw_output_dir": "/home/mips/pi05_datas/banana_task_episodes",
+  "action_source": "follower_next_state",
+  "export_fps": 10,
+  "action_horizon": 16,
+  "target_joint": "joint6",
+  "target_vector_index": 5,
+  "target_meaning": "机械臂第六关节，不是夹爪；夹爪是索引 6 的独立 gripper 维度",
+  "unit": "rad",
+  "joint6_range_reference": {
+    "source": "urdf",
+    "path": "/home/mips/piper_ros/src/piper_description/urdf/piper_description.urdf",
+    "lower_rad": -2.0944,
+    "upper_rad": 2.0944,
+    "policy": "按用户最终指定，以 URDF 作为本轮补采与范围验收依据；±180°不作为验收范围。此字段记录计划依据，不会自动改写录制器、控制器或驱动器限位。"
+  },
+  "angle_bins": [
+    {"id": "j6_a", "range_rad": [0.70, 0.95], "reference_rad": 0.80, "train_episodes": 4, "new_test_episodes": 1},
+    {"id": "j6_b", "range_rad": [0.95, 1.25], "reference_rad": 1.10, "train_episodes": 4, "new_test_episodes": 1},
+    {"id": "j6_c", "range_rad": [1.25, 1.55], "reference_rad": 1.40, "train_episodes": 4, "new_test_episodes": 1},
+    {"id": "j6_d", "range_rad": [1.55, 1.76], "reference_rad": 1.70, "train_episodes": 4, "new_test_episodes": 1}
+  ],
+  "new_group_roles": {
+    "scene_003": {"split": "train", "episodes_per_angle_bin": 2, "description": "新训练布局 A；每档分别覆盖抓取阶段和放置阶段"},
+    "scene_004": {"split": "train", "episodes_per_angle_bin": 2, "description": "新训练布局 B；与布局 A 具有真实摆放或物体朝向差异"},
+    "scene_005": {"split": "test", "episodes_per_angle_bin": 1, "description": "独立的新留出布局 C；与训练布局具有真实场景差异"}
+  },
+  "frozen_group_split_for_next_export": {
+    "scene_001": "train",
+    "scene_002": "test",
+    "scene_003": "train",
+    "scene_004": "train",
+    "scene_005": "test"
+  },
+  "split_plan_auto_applied": false,
+  "new_train_episodes": 16,
+  "new_test_episodes": 4,
+  "collection_rules": [
+    "人工遥操作录制完整的接近、抓取、抬起、转运、放置与松手过程，确认真实完成帧后保存结果。",
+    "参考角度用于安排采样覆盖，不是自动运动指令，也不是必须全程固定的关节角。",
+    "每档四条训练示教中，两条重点覆盖抓取阶段、两条重点覆盖放置阶段；以真实从臂反馈复核实际分布。",
+    "任务名与语言指令保持香蕉入盒语义；角度档位与计划槽位写登记表。",
+    "扰动编号填写实际场景组，同一真实场景组整体留在同一划分。",
+    "旧八条 test 保持留出，新四条 test 独立记录；合并转换时固定分组，不直接重新运行哈希划分。"
+  ],
+  "normalization_policy": "新增数据验收并冻结划分后，仅用合格 train 重算独立版本的统计；保留当前统计和 checkpoint，新模型绑定新资产。",
+  "evidence": {
+    "previous_effect_report": "/home/mips/piper_ros/docs/PI05_LORA_TRAINING_EFFECT_20261113.md",
+    "distribution_check": "/home/mips/pi05_datas/evaluations/pi05_lora_2000_20261113_v1/distribution_check.json"
+  }
+}

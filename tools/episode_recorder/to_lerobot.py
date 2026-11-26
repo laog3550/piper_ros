@@ -12,6 +12,8 @@ import sys
 import tempfile
 
 import numpy as np
+from camera_source_profile import episode_profile_acceptance
+from camera_sync import causal_rgb_candidates, header_rate_stats
 
 try:
     from rosbags.rosbag2 import Reader
@@ -63,6 +65,15 @@ ACTION_PROVENANCE = {"master_target": "human_demonstration",
 
 def fail(message):
     raise ValueError(message)
+
+
+def episode_language_instruction(meta):
+    """Use the recorded instruction for model conditioning, never the display name."""
+    fields = meta.get("task_metadata")
+    instruction = fields.get("language_instruction") if isinstance(fields, dict) else None
+    if not isinstance(instruction, str) or not instruction.strip():
+        fail("缺少非空 task_metadata.language_instruction，不能用任务名代替语言指令")
+    return instruction.strip()
 
 
 class InvalidFrame(ValueError):
@@ -230,14 +241,17 @@ def vector(message, topic, allow_negative_gripper=False):
     return values
 
 
-def can_vector(message, topic, max_can_skew_ns, gripper_calibration=None, *, raw_signed_gripper=False):
+def can_vector(message, topic, max_can_skew_ns, gripper_calibration=None, *, raw_signed_gripper=False,
+               gripper_space="zero-corrected"):
+    if gripper_space not in ("raw", "zero-corrected"):
+        fail("gripper_space 必须为 raw 或 zero-corrected")
     arm, kind = topic.split("/")[2:]
     if (message.source_topic != f"/piper_direct/{arm}/{kind}"
             or message.header.frame_id != f"can_{arm}"
             or list(message.source_can_ids) != CAN_IDS[kind]):
         fail(f"{topic}: CAN 来源话题、接口或 ID 不符")
     values = vector(message, topic, allow_negative_gripper=(gripper_calibration is not None
-                                                           or raw_signed_gripper))
+                                                           or raw_signed_gripper or gripper_space == "raw"))
     flags = []
     if any(message.missing):
         flags.append("missing")
@@ -256,7 +270,7 @@ def can_vector(message, topic, max_can_skew_ns, gripper_calibration=None, *, raw
     timestamps = [stamp_value(value) for value in message.source_stamps]
     if max(timestamps) != stamp(message) or max(timestamps) - min(timestamps) > max_can_skew_ns:
         raise InvalidFrame(f"{topic}: Header 与四帧来源时间不一致或超窗")
-    if gripper_calibration is not None:
+    if gripper_calibration is not None and gripper_space == "zero-corrected":
         setting = gripper_calibration["streams"][topic]
         corrected = float(values[6]) - setting["closed_reference"]
         if abs(corrected) < 1e-6:
@@ -340,6 +354,18 @@ def merge_intervals(intervals):
     return merged
 
 
+def completion_reference_ns(marker):
+    """Keep the image identity separate from its asynchronous causal bundle reference."""
+    header = marker.get("header_stamp_ns")
+    reference = marker.get("alignment_reference_timestamp_ns",
+                           (marker.get("source_validation") or {}).get("alignment_reference_timestamp_ns", header))
+    if (type(header) is not int or type(reference) is not int or reference < header
+            or reference - header > 40_000_000
+            or (reference != header and marker.get("source_topic") != CAMERAS["top_rgb"])):
+        fail("顶部完成帧与同步组参考时刻须为真实时间戳，偏差不得超过 40 ms")
+    return reference
+
+
 def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spool_dir=None,
                  input_format="joint-state", max_can_skew_ns=30_000_000,
                  max_camera_gap_ns=100_000_000, max_camera_skew_ns=30_000_000,
@@ -347,7 +373,13 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                  extract_valid_segments=False, require_training_contract=True, source_acceptance=None,
                  action_source="master_target",
                  _metadata_override=None, _reader_factory=None, _deserialize=None,
-                 _raw_signed_gripper=False, completion_header_range=None):
+                 _raw_signed_gripper=False, completion_header_range=None,
+                 gripper_space="zero-corrected", purpose="legacy_unlabeled",
+                 _task_start_at_ready=False):
+    if gripper_space not in ("raw", "zero-corrected"):
+        fail("gripper_space 必须为 raw 或 zero-corrected")
+    if gripper_space == "raw" and input_format != "can-vector":
+        fail("原始有符号夹爪导出必须使用 can-vector 来源")
     if action_source not in ACTION_PROVENANCE:
         fail(f"action_source 无效：{action_source}")
     if _raw_signed_gripper and (_metadata_override is None or require_training_contract
@@ -361,6 +393,8 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
         if require_training_contract or materialize or spool_dir is not None or source_acceptance is not None:
             fail("停止后元数据覆盖仅可用于不授予导出资格的只读完成帧检查")
         meta = dict(_metadata_override)
+    if _task_start_at_ready and (_metadata_override is None or meta.get("mode") != "task"):
+        fail("完整任务就绪网格仅可用于不授予导出资格的只读任务检查")
     binding = (meta.get("task_metadata") or {}).get("gripper_calibration_evidence")
     if binding and not _raw_signed_gripper:
         if gripper_calibration is None:
@@ -376,14 +410,20 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
     if meta.get("schema_version") not in (1, 2) or meta.get("state") != "saved":
         fail(f"{path}: 仅接受 schema_version=1/2 且 state=saved 的 Episode")
     acceptance = source_acceptance_for_episode(path, meta, source_acceptance)
-    accepted_checks = acceptance["record"]["checks"] if acceptance else ()
+    accepted_checks = set(acceptance["record"]["checks"]) if acceptance else set()
+    camera_acceptance = None
+    if require_training_contract and ("calibration" not in accepted_checks
+            or (meta.get("task_metadata") or {}).get("camera_source_profile")):
+        camera_acceptance = episode_profile_acceptance(
+            path, meta, _deserialize or (TYPESTORE.deserialize_cdr if TYPESTORE else None))
+    if camera_acceptance:
+        accepted_checks.add("calibration")
     contract_reasons = training_contract_reasons(meta, expected_mode, accepted_checks, action_source)
     if require_training_contract and contract_reasons:
         fail(f"{path}: {'；'.join(contract_reasons)}")
     meta["_source_export_acceptance"] = acceptance
-    task = meta.get("task")
-    if not isinstance(task, str) or not task.strip():
-        fail(f"{path}: task 为空")
+    meta["_camera_profile_acceptance"] = camera_acceptance
+    task = episode_language_instruction(meta)
     if input_format not in ("joint-state", "can-vector"):
         fail("input_format 无效")
     if extract_valid_segments and input_format != "can-vector":
@@ -393,6 +433,30 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
     start, stop = meta.get("started_at_unix_ns"), meta.get("stopped_at_unix_ns")
     if type(start) is not int or type(stop) is not int or start <= 0 or stop <= start:
         fail(f"{path}: Episode 录制区间无效")
+    if _task_start_at_ready:
+        ready = meta.get("ready_at_unix_ns", start)
+        if type(ready) is not int or not start <= ready < stop:
+            fail("完整任务就绪时刻不在录制区间内")
+        start = ready
+        meta["_task_start_ns"] = start
+    if purpose == "complete_task":
+        label, reasons = complete_task_label(meta)
+        if reasons:
+            fail("；".join(reasons))
+        if meta["task_metadata"].get("action_source") != action_source:
+            fail("complete_task 的显式 action_source 与请求不一致")
+        start = max(start, meta.get("ready_at_unix_ns", start))
+        stop = completion_reference_ns(label["completion_frame"])
+        if stop <= start:
+            fail("完整任务完成帧早于录制就绪时刻")
+        if arms != ["left", "right"] or fps != 10 or input_format != "can-vector":
+            fail("complete_task 必须使用 BIMANUAL、can-vector、10 Hz")
+        extract_valid_segments = True
+        if max_source_skew_ns is None or not 0 < max_source_skew_ns <= 40_000_000:
+            fail("complete_task 必须指定不大于 40 ms 的总体同步阈值")
+        if not 0 <= max_camera_skew_ns <= 40_000_000:
+            fail("complete_task 相机同步阈值不得大于 40 ms")
+        meta["_task_start_ns"] = start
     state_topics = CAN_STATES if input_format == "can-vector" else STATES
     if action_source != "master_target" and input_format != "can-vector":
         fail("follower_next_state 仅适用于 can-vector")
@@ -490,13 +554,14 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                     "gripper_mapping_verified": bool(message.gripper_mapping_verified)}
                 try:
                     value, can_stamps = can_vector(message, topic, max_can_skew_ns, gripper_calibration,
-                                                   raw_signed_gripper=_raw_signed_gripper)
+                                                   raw_signed_gripper=_raw_signed_gripper,
+                                                   gripper_space=gripper_space)
                     # The next-state action for the last state may be one grid
                     # period after the Episode's logical stop.
                     source_stop = stop
                     if action_source == "follower_next_state" and topic in action_topics.values():
                         source_stop += round(1_000_000_000 / fps)
-                    if min(can_stamps) < start or max(can_stamps) > source_stop:
+                    if min(can_stamps) < meta["started_at_unix_ns"] or max(can_stamps) > source_stop:
                         raise InvalidFrame(f"{topic}: CAN 来源时间不在 Episode 录制区间内")
                 except InvalidFrame as exception:
                     if not extract_valid_segments:
@@ -512,7 +577,9 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                         "raw_missing": list(map(bool, message.missing)),
                         "raw_stale": list(map(bool, message.stale)),
                         "raw_time_inconsistent": bool(message.time_inconsistent),
-                        "gripper_calibration_applied": gripper_calibration is not None}
+                        "gripper_calibration_applied": (gripper_calibration is not None
+                                                        and gripper_space == "zero-corrected"),
+                        "gripper_space": gripper_space}
             else:
                 value, can_stamps = vector(message, topic), None
             streams[topic].append((timestamp, value, can_stamps, error))
@@ -557,6 +624,7 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
         if gap > max_camera_gap_ns and not extract_valid_segments:
             fail(f"{path}: {topic} 的 RGB Header 间隔 {gap} ns 超过连续性阈值")
     period = 1_000_000_000 / fps
+    action_period_ns = round(period)
     if input_format == "can-vector":
         first = max(streams[action_topics[arm]][0][0] for arm in arms)
         last = min(streams[action_topics[arm]][-1][0] for arm in arms)
@@ -675,7 +743,7 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
     def build_aligned_frame(timestamp, index=None, reference=None, camera_selection=None):
         reference = timestamp if reference is None else reference
         follower_action = action_source == "follower_next_state"
-        action_reference = reference + period if follower_action else reference
+        action_reference = reference + action_period_ns if follower_action else reference
         source_stamps, can_sources = {}, {}
         action_source_stamps, action_can_sources = {}, {}
         actions, states = [], []
@@ -695,7 +763,7 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                 # The last state's action is the next observed state, which may
                 # be up to one grid period after the logical Episode stop.
                 actual, value, can_stamps, _ = preceding(
-                    topic, action_reference, allow_after_stop_ns=period)
+                    topic, action_reference, allow_after_stop_ns=action_period_ns)
                 if actual > action_reference:
                     raise InvalidFrame(f"{topic}: 下一状态 Header 晚于动作参考时刻")
                 if actual <= source_stamps[topic]:
@@ -773,7 +841,7 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                 "reference_timestamp_ns": reference,
                 "action_reference_timestamp_ns": action_reference,
                 "action_source": action_source,
-                "action_offset_ns": period if follower_action else 0,
+                "action_offset_ns": action_period_ns if follower_action else 0,
                 "grid_lag_ns": timestamp - reference}
         return frame, skew, source_skew
 
@@ -784,21 +852,11 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
         # Action/state labels are sampled at the bundle's real Header reference;
         # every non-held source must also remain <= max_age from the grid.
         limit = min(max_age_ns, max_camera_gap_ns) if extract_valid_segments else max_age_ns
-        references = set()
-        for topic in camera_topics:
-            times = indexes[topic]
-            begin, end = bisect_right(times, timestamp - limit - 1), bisect_right(times, timestamp)
-            references.update(times[begin:end])
         failure = InvalidFrame(f"{path}: RGB 图像组在采样网格前缺帧或超窗")
-        for reference in sorted(references, reverse=True):
-            selection = {topic: bisect_right(indexes[topic], reference) - 1 for topic in camera_topics}
-            if any(index < 0 for index in selection.values()):
-                continue
-            selected = {topic: indexes[topic][index] for topic, index in selection.items()}
+        source_failure = None
+        for reference, selection, selected in causal_rgb_candidates(indexes, camera_topics, timestamp, limit):
             if required_camera and required_camera[0] in selected and (
                     selected[required_camera[0]] != required_camera[1]):
-                continue
-            if any(timestamp - stamp > limit for stamp in selected.values()):
                 continue
             if max(selected.values()) - min(selected.values()) > max_camera_skew_ns:
                 failure = InvalidFrame(f"{path}: RGB 之间的 Header 时间差超过同步阈值")
@@ -810,8 +868,11 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                     raise InvalidFrame("图像组参考时刻与采样网格不在同一连续有效来源区间内")
                 return frame
             except InvalidFrame as error:
-                failure = error
-        raise failure
+                # A coherent RGB bundle reached the source checks. Preserve
+                # its failure instead of masking it with an older bad bundle.
+                if source_failure is None:
+                    source_failure = error
+        raise source_failure if source_failure is not None else failure
 
     frames, segments, rejected_frames = [], [], []
     max_selected_camera_skew = max_selected_source_skew = 0
@@ -858,6 +919,9 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
     hold_frame_counts = Counter(frame["__hold__"]["hold_id"] for frame in frames
                                 if frame.get("__hold__"))
     meta["_quality"] = {"camera_max_gap_ns": camera_gaps,
+                        "camera_header_stats": {topic: header_rate_stats(indexes[topic])
+                                                for topic in camera_topics},
+                        "source_fps_policy": "independent_sources", "resample_fps": fps,
                         "transport_diagnostics": transport_diagnostics,
                         "alignment_policy": ((FOLLOWER_ALIGNMENT_POLICY if action_source == "follower_next_state"
                                               else ALIGNMENT_POLICY) if input_format == "can-vector"
@@ -887,19 +951,26 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
         completion_segments = {}
         completion_errors = {}
         completion_proofs = {}
+        completion_references = {
+            (item.get("source_topic"), item.get("header_stamp_ns")): completion_reference_ns(item)
+            for item in meta.get("annotations", [])
+            if item.get("kind") == "task_complete" and (
+                "alignment_reference_timestamp_ns" in item
+                or "alignment_reference_timestamp_ns" in (item.get("source_validation") or {}))}
         for topic, timestamps in meta["_camera_header_stamps"].items():
             completion_segments[topic] = {}
             for timestamp in timestamps:
                 if completion_header_range is not None and not (
                         completion_header_range[0] <= timestamp <= completion_header_range[1]):
                     continue
-                segment = next((item for item in segments if item["valid_start_ns"] <= timestamp <= item["valid_stop_ns"]), None)
+                reference = completion_references.get((topic, timestamp), timestamp)
+                segment = next((item for item in segments if item["valid_start_ns"] <= reference <= item["valid_stop_ns"]), None)
                 if segment is None:
                     completion_errors[(topic, timestamp)] = "完成帧不在已对齐的连续片段内"
                     continue
                 try:
                     completion_frame, camera_skew, source_skew = aligned_frame(
-                        timestamp, required_camera=(topic, timestamp))
+                        reference, required_camera=(topic, timestamp))
                 except InvalidFrame as error:
                     completion_errors[(topic, timestamp)] = str(error)
                     continue
@@ -958,9 +1029,11 @@ def sft_label(meta):
     if (skill in SKILLS[1:] and arm_mode != "BIMANUAL"
             or skill == SKILLS[0] and arm_mode not in ("LEFT", "RIGHT")):
         reasons.append("skill 与 arm_mode 不匹配")
-    task_text = meta.get("task")
-    if not isinstance(task_text, str) or not task_text.strip():
-        reasons.append("缺少该 Episode 的 task 文本")
+    try:
+        task_text = episode_language_instruction(meta)
+    except ValueError as error:
+        task_text = None
+        reasons.append(str(error))
     annotations = meta.get("annotations")
     if not isinstance(annotations, list):
         return None, reasons + ["annotations 不是数组"]
@@ -1013,6 +1086,104 @@ def sft_label(meta):
             "group_id": group_id.strip(), "completion_frame": complete}, []
 
 
+def complete_task_label(meta):
+    """Full-task scope deliberately has no skill label or skill completion gate."""
+    reasons = []
+    if meta.get("schema_version") != 2 or meta.get("mode") != "task" or meta.get("state") != "saved":
+        reasons.append("complete_task 需要已保存的 v2 task Episode")
+    fields = meta.get("task_metadata") or {}
+    if not isinstance(fields, dict):
+        return None, reasons + ["task_metadata 必须为对象"]
+    if fields.get("arm_mode") != "BIMANUAL":
+        reasons.append("完整任务须为 BIMANUAL（14 维）")
+    initial = fields.get("initial_conditions") or {}
+    group = initial.get("perturbation_id") if isinstance(initial, dict) else None
+    if not isinstance(group, str) or not group.strip():
+        reasons.append("完整任务缺少 perturbation_id 场景组标识")
+    try:
+        instruction = episode_language_instruction(meta)
+    except ValueError as error:
+        instruction = None
+        reasons.append(str(error))
+    annotations = meta.get("annotations")
+    if not isinstance(annotations, list):
+        return None, reasons + ["annotations 不是数组"]
+    outcomes = [a for a in annotations if isinstance(a, dict) and a.get("kind") == "outcome"]
+    completes = [a for a in annotations if isinstance(a, dict) and a.get("kind") == "task_complete"]
+    if (len(outcomes) != 1 or outcomes[0].get("value") != "success" or meta.get("outcome") != "success"):
+        reasons.append("完整任务需要唯一且与 Episode 一致的 success outcome 标注")
+    complete = completes[0] if len(completes) == 1 else None
+    start = meta.get("started_at_unix_ns")
+    stop = meta.get("stopped_at_unix_ns")
+    raw_stop = meta.get("raw_stopped_at_unix_ns", stop)
+    if (type(start) is not int or type(stop) is not int or type(raw_stop) is not int
+            or not 0 < start < stop <= raw_stop):
+        return None, reasons + ["完整任务录制区间无效"]
+    if complete is None or complete.get("value") != "success":
+        reasons.append("缺少唯一 task_complete=success 完成标注")
+    else:
+        topic, stamp = complete.get("source_topic"), complete.get("header_stamp_ns")
+        if (topic not in CAMERAS.values() or topic not in (meta.get("frame_topics") or [])
+                or type(stamp) is not int or not start <= stamp <= stop
+                or complete.get("frame_resolution_required") is True):
+            reasons.append("task_complete 缺少录制区间内可核验的彩色相机 Header")
+        if ("alignment_reference_timestamp_ns" in complete
+                or "alignment_reference_timestamp_ns" in (complete.get("source_validation") or {})):
+            try:
+                if completion_reference_ns(complete) > stop:
+                    reasons.append("完成图像组参考时刻晚于 Episode 截止")
+            except ValueError as error:
+                reasons.append(str(error))
+    for item in (*outcomes, *completes):
+        backfill = item.get("annotation_origin") == "post_collection_backfill"
+        review = item.get("annotation_origin") in ("save_selection", "post_recording_review", "post_collection_backfill")
+        stamp = item.get("reviewed_at_unix_ns" if review else "recorded_at_unix_ns")
+        lower, upper = (raw_stop, meta.get("saved_at_unix_ns")) if review else (start, raw_stop)
+        if backfill:
+            lower = meta.get("saved_at_unix_ns")
+            upper = meta.get("annotations_updated_at_unix_ns")
+        if type(stamp) is not int or type(lower) is not int or type(upper) is not int or not lower <= stamp <= upper:
+            reasons.append("完整任务标注缺少有效的记录或复核时间")
+    if reasons:
+        return None, reasons
+    return {"skill_id": None, "group_id": group.strip(), "task_text": instruction.strip(),
+            "completion_frame": complete}, []
+
+
+def select_complete_task_frames(meta, frames, label, arms, input_format):
+    selected, coverage = select_sft_frames(meta, frames, label, arms, input_format)
+    completion = completion_reference_ns(label["completion_frame"])
+    begin = meta.get("_task_start_ns", meta.get("ready_at_unix_ns", meta["started_at_unix_ns"]))
+    selected = [f for f in selected if f["__target_timestamp_ns__"] >= begin]
+    coverage.update(annotated_frames=len(selected), window_count=max(0, len(selected) - ACTION_HORIZON + 1),
+                    annotation_coverage=len(selected) / len(frames) if frames else 0)
+    # Losing an earlier phase must never silently turn a partial task into a
+    # successful full-task sample, even when the final segment has 16 windows.
+    before = [f for f in frames if begin <= f["__target_timestamp_ns__"] <= completion]
+    if len({f["__segment_index__"] for f in before}) != 1:
+        fail("完整任务完成前存在来源中断，不能仅导出最后片段")
+    if before[0]["__target_timestamp_ns__"] - begin > 100_000_000:
+        fail("完整任务开头缺失超过 100 ms，不能裁掉前序动作")
+    if any(before[0]["__target_timestamp_ns__"] <= r["target_timestamp_ns"] <= completion
+           for r in meta["_quality"].get("rejected_frames", [])):
+        fail("完整任务完成前存在无效采样帧")
+    if coverage["window_count"] < 16:
+        fail("完整任务至少需要 16 个连续的 16 步窗口（31 帧）")
+    for frame in selected:
+        stamps = list(frame["__source_header_ns__"].values())
+        future = list((frame.get("__action_source_header_ns__") or {}).values())
+        if max(stamps) - min(stamps) >= 40_000_000 or (future and max(future) - min(future) >= 40_000_000):
+            fail("完整任务的实际来源同步偏差须 <40 ms")
+    tail = len(selected) - 1
+    while tail > 0 and np.allclose(selected[tail - 1]["action"], selected[-1]["action"],
+                                   rtol=0, atol=1e-5):
+        tail -= 1
+    stationary_ns = selected[-1]["__target_timestamp_ns__"] - selected[tail]["__target_timestamp_ns__"]
+    if stationary_ns >= 1_000_000_000:
+        fail("完整任务完成前有至少 1 秒静止尾，请复核完成时刻")
+    return selected, {**coverage, "stationary_tail_ns": stationary_ns, "scope": "complete_task"}
+
+
 def group_split(group_ids, test_percent):
     """Deterministically assign complete perturbation groups to train/test."""
     groups = set(group_ids)
@@ -1026,6 +1197,7 @@ def group_split(group_ids, test_percent):
 def select_sft_frames(meta, frames, label, arms, input_format):
     complete = label["completion_frame"]
     topic, timestamp = complete["source_topic"], complete["header_stamp_ns"]
+    cutoff = completion_reference_ns(complete)
     if timestamp not in meta["_camera_header_stamps"].get(topic, ()):
         fail("完成帧 Header 未在该 Episode 的相机消息中找到")
     follower_action = bool(frames and frames[0].get("__action_source_header_ns__"))
@@ -1041,8 +1213,8 @@ def select_sft_frames(meta, frames, label, arms, input_format):
         if segment_index is None:
             fail("完成帧不属于任何连续有效片段；其他片段不能继承成功标注")
     selected = [frame for frame in frames if max(action_stamp(frame, arm)
-                  for arm in arms) <= timestamp and (not segmented or (
-                  frame["__segment_index__"] == segment_index and frame["__target_timestamp_ns__"] <= timestamp))]
+                  for arm in arms) <= cutoff and (not segmented or (
+                  frame["__segment_index__"] == segment_index and frame["__target_timestamp_ns__"] <= cutoff))]
     minimum = ACTION_HORIZON if segmented else 2
     if len(selected) < minimum:
         fail(f"完成帧所属片段在完成前不足 {minimum} 帧连续有效示教")
@@ -1063,6 +1235,9 @@ def convert(args):
     if calibration_path and args.input_format != "can-vector":
         fail("--gripper-calibration 仅适用于 can-vector")
     gripper_calibration = load_gripper_calibration(calibration_path) if calibration_path else None
+    gripper_space = getattr(args, "gripper_space", "zero-corrected")
+    if gripper_space == "raw" and args.input_format != "can-vector":
+        fail("--gripper-space raw 仅适用于 can-vector")
     acceptance_path = getattr(args, "source_acceptance", None)
     source_acceptance = load_source_acceptance(acceptance_path) if acceptance_path else None
     action_source = getattr(args, "action_source", "master_target")
@@ -1074,20 +1249,35 @@ def convert(args):
     prepared = []
     excluded = []
     success_sft = getattr(args, "success_sft", False)
+    purpose = getattr(args, "purpose", None) or ("success_sft" if success_sft else "legacy_unlabeled")
+    if success_sft and purpose != "success_sft":
+        fail("--success-sft 不能与其他 --purpose 混用")
+    complete_task = purpose == "complete_task"
+    if complete_task and (success_sft or getattr(args, "skills", None) or args.arm_mode != "BIMANUAL"
+                          or args.input_format != "can-vector" or args.fps != 10):
+        fail("complete_task 需要 BIMANUAL、can-vector、10 Hz，不能与 --success-sft/--skills 混用")
+    success_sft = success_sft or purpose == "success_sft"
+    labeled = success_sft or complete_task
+    labeler = complete_task_label if complete_task else sft_label
+    selector = select_complete_task_frames if complete_task else select_sft_frames
     extract_segments = getattr(args, "extract_valid_segments", False)
+    if complete_task and extract_segments:
+        fail("complete_task 必须保留完整任务，不能与 --extract-valid-segments 混用")
     if extract_segments and args.input_format != "can-vector":
         fail("--extract-valid-segments 仅适用于 can-vector")
     source_skew_ms = getattr(args, "max_source_skew_ms", None)
-    if (success_sft or extract_segments) and source_skew_ms is None:
+    if (labeled or extract_segments) and source_skew_ms is None:
         fail("成功 SFT 或连续片段提取必须显式指定 --max-source-skew-ms")
+    if complete_task and (not 0 < source_skew_ms <= 40 or getattr(args, "max_camera_skew_ms", 40) > 40):
+        fail("complete_task 的相机和总体同步阈值不得大于 40 ms")
     skills = set(getattr(args, "skills", None) or ())
     ids = set()
     for path in paths:
         label = None
-        if success_sft:
+        if labeled:
             try:
                 raw_meta = json.loads((path / "episode.json").read_text(encoding="utf-8"))
-                label, reasons = sft_label(raw_meta)
+                label, reasons = labeler(raw_meta)
             except (OSError, ValueError) as error:
                 label, reasons = None, [str(error)]
             if label is not None and skills and label["skill_id"] not in skills:
@@ -1108,14 +1298,16 @@ def convert(args):
                                         max_source_skew_ns=int(source_skew_ms * 1e6) if source_skew_ms is not None else None,
                                         extra_frame_topics=extra_frames,
                                         gripper_calibration=gripper_calibration,
+                                        gripper_space=gripper_space,
                                         extract_valid_segments=extract_segments,
                                         action_source=action_source,
+                                        purpose=purpose,
                                         source_acceptance=source_acceptance)
             annotation_stats = None
-            if success_sft:
-                frames, annotation_stats = select_sft_frames(meta, frames, label, arms, args.input_format)
+            if labeled:
+                frames, annotation_stats = selector(meta, frames, label, arms, args.input_format)
         except (ValueError, OSError) as error:
-            if not success_sft and not extract_segments:
+            if not labeled and not extract_segments:
                 raise
             excluded.append({"source": str(path.resolve()), "reasons": [str(error)]})
             continue
@@ -1138,7 +1330,9 @@ def convert(args):
             prepared.append((path, meta, len(frames), episode_id, digest, label, annotation_stats, None, episode_id))
     if len({item[8] for item in prepared}) < 2:
         fail(f"至少需要两个合格 Episode 才能划分 train/test；排除 {len(excluded)} 段")
-    if success_sft:
+    if complete_task and len({item[5]["task_text"] for item in prepared}) != 1:
+        fail("complete_task 的所有 Episode 必须使用同一固定语言指令")
+    if labeled:
         group_splits, test_count = group_split((item[5]["group_id"] for item in prepared), args.test_percent)
         split_rule = (f"sha256(task_metadata.initial_conditions.perturbation_id) 排序前 "
                       f"{test_count}/{len(group_splits)} 个完整场景组为 test")
@@ -1150,12 +1344,12 @@ def convert(args):
         split_rule = f"sha256(源 episode_id) 排序前 {test_count}/{len(source_ids)} 个完整来源为 test"
     args.output_dir.mkdir(parents=True)
     manifest = {"format": "LeRobotDataset v3.0", "lerobot_version": "0.4.4", "fps": args.fps,
-                "eligibility_scope": "source_sft_export", "training_ready": False,
+                "eligibility_scope": "complete_task" if complete_task else "source_sft_export", "training_ready": False,
                 "training_normalization": {"status": "pending_train_statistics_and_checkpoint_binding",
                                            "verified": False, "required_source_split": "train"},
-                "purpose": "success_sft" if success_sft else "legacy_unlabeled",
+                "purpose": purpose,
                 "extract_valid_segments": extract_segments,
-                "action_horizon": ACTION_HORIZON if extract_segments else None,
+                "action_horizon": ACTION_HORIZON if extract_segments or complete_task else None,
                 "max_source_skew_ms": source_skew_ms,
                 "max_camera_skew_ms": getattr(args, "max_camera_skew_ms", 40),
                 "action_source": action_source,
@@ -1169,6 +1363,11 @@ def convert(args):
                 "arm_mode": args.arm_mode, "input_format": args.input_format,
                 "joint_names": [f"{arm}.{joint}" for arm in arms for joint in JOINTS],
                 "state_unit": "rad (joint1..6), m (gripper)", "action_space": "absolute_joint_position_7",
+                "gripper_space": gripper_space,
+                "gripper_calibration_applied": bool(gripper_calibration is not None
+                                                    and gripper_space == "zero-corrected"),
+                "gripper_values_clipped": bool(gripper_calibration is not None
+                                               and gripper_space == "zero-corrected"),
                 "split_rule": split_rule,
                 "gripper_calibration": ({"path": str(calibration_path.resolve()),
                     "sha256": hashlib.sha256(calibration_path.read_bytes()).hexdigest(),
@@ -1182,7 +1381,7 @@ def convert(args):
                                         robot_type="piper", use_videos=False)
         expected_episodes = expected_frames = 0
         for path, meta, count, episode_id, digest, label, annotation_stats, segment_index, source_id in prepared:
-            assigned = group_splits[label["group_id"]] if success_sft else (
+            assigned = group_splits[label["group_id"]] if labeled else (
                 "test" if source_id in test_ids else "train")
             if assigned != split:
                 continue
@@ -1197,17 +1396,19 @@ def convert(args):
                                          extra_frame_topics=(label["completion_frame"]["source_topic"],) if (
                                              label and label["completion_frame"]["source_topic"] not in CAMERAS.values()) else (),
                                          gripper_calibration=gripper_calibration,
+                                         gripper_space=gripper_space,
                                          extract_valid_segments=extract_segments,
                                          action_source=action_source,
+                                         purpose=purpose,
                                          source_acceptance=source_acceptance)
-                if success_sft:
-                    frames, _ = select_sft_frames(written_meta, frames, label, arms, args.input_format)
+                if labeled:
+                    frames, _ = selector(written_meta, frames, label, arms, args.input_format)
                 if extract_segments:
                     frames = [frame for frame in frames if frame["__segment_index__"] == segment_index]
                 if len(frames) != count:
                     fail(f"{episode_id}: 预检与写出帧数不一致")
                 for index, frame in enumerate(frames):
-                    if success_sft:
+                    if labeled:
                         frame["task"] = label["task_text"]
                     timestamps_file.write(json.dumps({"split": split, "episode_id": episode_id,
                                                       "source_episode_id": source_id,
@@ -1246,13 +1447,14 @@ def convert(args):
                                          "normalization_version": meta["task_metadata"].get("normalization_version"),
                                          "training_normalization": normalization_status(meta["task_metadata"]),
                                          "source_export_acceptance": meta.get("_source_export_acceptance"),
+                                         "camera_source_profile": meta.get("_camera_profile_acceptance"),
                                          "deferred_training_checks": {
                                              key: check for key, check in (meta["task_metadata"].get(
                                                  "collection_contract_checks") or {}).items()
                                              if key in DOWNSTREAM_TRAINING_CHECKS},
                                          "skill_id": label["skill_id"] if label else None,
                                          "group_id": label["group_id"] if label else None,
-                                         "task_text": label["task_text"] if label else meta["task"],
+                                         "task_text": label["task_text"] if label else episode_language_instruction(meta),
                                          "annotation_quality": annotation_stats,
                                          "source_quality": meta.get("_quality"),
                                          "bag_validation": meta.get("bag_validation")})
@@ -1261,8 +1463,13 @@ def convert(args):
         if check.meta.total_episodes != expected_episodes or len(check) != expected_frames:
             fail(f"{split}: LeRobot 回读 Episode 或帧数不匹配")
         sample = check[0]
-        if tuple(sample["action"].shape) != (7 * len(arms),) or tuple(sample["observation.images.top_rgb"].shape) != (3, 480, 640):
+        if (tuple(sample["action"].shape) != (7 * len(arms),)
+                or tuple(sample["observation.images.top_rgb"].shape) != (3, 480, 640)):
             fail(f"{split}: LeRobot 回读特征维度不匹配")
+        if complete_task and (tuple(sample["observation.state"].shape) != (14,)
+                or any(tuple(sample[f"observation.images.{camera}"].shape) != (3, 480, 640)
+                       for camera in CAMERAS)):
+            fail(f"{split}: 完整任务 LeRobot 回读须为 14 维状态、三相机")
     timestamps_file.close()
     (args.output_dir / "conversion_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"output": str(args.output_dir), "episodes": len(prepared),
@@ -1279,7 +1486,9 @@ def main():
     parser.add_argument("--action-source", choices=tuple(ACTION_PROVENANCE), default="master_target",
                         help="master_target：主臂绝对目标；follower_next_state：从臂反馈 t+1 作为动作")
     parser.add_argument("--gripper-calibration", type=Path,
-                        help="can-vector 的四路夹爪闭合零点与 0～100 mm 导出范围 JSON")
+                        help="四路夹爪映射及采集绑定证据；raw 模式仅核验绑定，不应用零点或裁剪")
+    parser.add_argument("--gripper-space", choices=("raw", "zero-corrected"),
+                        help="can-vector 默认 raw，保留有符号 CAN 原值；zero-corrected 显式复现旧版零点平移与裁剪")
     parser.add_argument("--source-acceptance", type=Path,
                         help="绑定原 Episode 摘要、版本和证据 SHA-256 的独立来源验收 JSON；不授予训练资格")
     parser.add_argument("--extract-valid-segments", action="store_true",
@@ -1293,9 +1502,13 @@ def main():
     parser.add_argument("--max-source-skew-ms", type=float,
                         help="成功 SFT 必填；每帧 RGB、状态、示教目标 Header 的最大总体跨度")
     parser.add_argument("--success-sft", action="store_true", help="仅导出 v2 已核验成功的原子技能 Episode")
+    parser.add_argument("--purpose", choices=("legacy_unlabeled", "success_sft", "complete_task"),
+                        help="complete_task：独立完整任务门禁，14 维、三相机、10 Hz")
     parser.add_argument("--skills", nargs="+", choices=SKILLS, help="仅导出所列原子技能")
     parser.add_argument("--test-percent", type=int, default=20)
     args = parser.parse_args()
+    if args.gripper_space is None:
+        args.gripper_space = "raw" if args.input_format == "can-vector" else "zero-corrected"
     if (args.fps <= 0 or not math.isfinite(args.max_age_ms) or args.max_age_ms <= 0
             or not math.isfinite(args.jitter_ms) or args.jitter_ms < 0
             or not math.isfinite(args.max_can_skew_ms) or args.max_can_skew_ms < 0
@@ -1305,11 +1518,11 @@ def main():
                 and (not math.isfinite(args.max_source_skew_ms) or args.max_source_skew_ms <= 0))
             or not 0 < args.test_percent < 100):
         parser.error("fps 或时间阈值、test-percent 无效")
-    if (args.success_sft or args.extract_valid_segments) and args.max_source_skew_ms is None:
+    if (args.success_sft or args.extract_valid_segments or args.purpose in ("success_sft", "complete_task")) and args.max_source_skew_ms is None:
         parser.error("--success-sft/--extract-valid-segments 必须显式指定 --max-source-skew-ms")
     if args.action_source != "master_target" and args.input_format != "can-vector":
         parser.error("--action-source follower_next_state 仅适用于 --input-format can-vector")
-    if args.skills and not args.success_sft:
+    if args.skills and not (args.success_sft or args.purpose == "success_sft"):
         parser.error("--skills 只能与 --success-sft 同用")
     try:
         convert(args)

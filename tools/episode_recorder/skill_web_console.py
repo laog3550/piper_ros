@@ -19,132 +19,16 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
+from completion_validation import TASK_COMPLETION_TOPIC
 from std_msgs.msg import String
 from piper_msgs.msg import PiperArmVector
 
 
 PAGE = Path(__file__).with_name("skill_web_console.html").read_bytes()
 CAMERA_NAMES = ("左腕", "右腕", "顶部")
-SKILLS = ("pick_and_place_banana_in_box", "flip_box_lid_bimanual", "latch_box_lid_bimanual")
-ARM_TOPICS = {arm: {"master_target": f"/piper_vector/{arm}/master_target",
-                    "slave_feedback": f"/piper_vector/{arm}/slave_feedback"}
-              for arm in ("left", "right")}
-COLLECTION_VERSION_FILES = {
-    "calibration_version": "collection_camera_info_snapshot.20261112_v2.json",
-    "data_convention_version": "collection_data_convention.20261105.json",
-}
-
-
-def collection_version_records():
-    root = Path(__file__).parents[2] / "config"
-    result = {}
-    for field, filename in COLLECTION_VERSION_FILES.items():
-        path = root / filename
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        expected_status = ("raw_collection_intrinsics_only" if field == "calibration_version"
-                           else "raw_collection_schema_only")
-        if (isinstance(record, dict) and isinstance(record.get("version_id"), str)
-                and record["version_id"].strip() and record.get("status") == expected_status):
-            result[field] = record
-    return result
-
-
-def provisional_collection_versions():
-    """Return traceable raw-collection identifiers, never training approval."""
-    return {field: record["version_id"] for field, record in collection_version_records().items()}
-
-
-def collection_version_evidence():
-    root = Path(__file__).parents[2] / "config"
-    versions = provisional_collection_versions()
-    return {field: {"path": f"config/{filename}",
-                    "sha256": hashlib.sha256((root / filename).read_bytes()).hexdigest()}
-            for field, filename in COLLECTION_VERSION_FILES.items() if field in versions}
-
-
-def teleoperation_ready(config, arm_mode):
-    mapping = config.get("teleoperation")
-    if not isinstance(mapping, dict) or mapping.get("source") != "master_slave_teleoperation":
-        return False
-    if mapping.get("mapping_verified") is not True or mapping.get("gripper_mapping_verified") is not True:
-        return False
-    required = ("left", "right") if arm_mode == "BIMANUAL" else (arm_mode.lower(),)
-    configured = set(config.get("topics", ()))
-    arms = mapping.get("arms")
-    return isinstance(arms, dict) and all(
-        arms.get(arm) == ARM_TOPICS[arm] and set(ARM_TOPICS[arm].values()).issubset(configured)
-        for arm in required)
-
-
-def collection_contract_diagnostics(config, arm_mode, calibration_version, data_convention_version):
-    """Separate recorded source declarations from training acceptance."""
-    records = collection_version_records()
-    action_source = config.get("action_source", "master_target")
-    if action_source not in ("master_target", "follower_next_state"):
-        raise ValueError("action_source 必须为 master_target 或 follower_next_state")
-    calibration_raw = calibration_version == records.get("calibration_version", {}).get("version_id")
-    convention = records.get("data_convention_version", {})
-    convention_known = bool(convention and data_convention_version == convention.get("version_id"))
-    mapping_ready = arm_mode in ("LEFT", "RIGHT", "BIMANUAL") and teleoperation_ready(config, arm_mode)
-    time_declared = convention_known and convention.get("time_domain") == "unix_ns"
-    checks = {
-        "time_domain": {
-            "status": "declared_pending_audit" if time_declared else "unverified",
-            "detail": ("原始采集约定为 Unix 纳秒；每条 Episode 仍须核对 Header 单调性和跨源同步"
-                       if time_declared else "缺少可追溯的原始时间域约定")},
-        "teleoperation_mapping": {
-            "status": "declared_pending_audit" if mapping_ready else "unverified",
-            "detail": ("配置声明所选执行臂的主目标、从反馈及夹爪映射已核对；仍须逐帧审计"
-                       if mapping_ready else "所选执行臂的主从话题或夹爪映射尚未在采集配置中声明已核对")},
-        "action_space": {
-            "status": "declared_pending_audit" if mapping_ready else "unverified",
-            "detail": (("配置声明从臂反馈下一时刻七维关节位置作为动作；仍须核对原始 CAN 来源和夹爪换算"
-                        if action_source == "follower_next_state"
-                        else "配置声明七维绝对关节目标；仍须核对原始 CAN 来源和夹爪换算")
-                       if mapping_ready else "动作空间尚不能根据未核验的主从映射声明")},
-        "action_provenance": {
-            "status": "declared_pending_audit" if mapping_ready else "unverified",
-            "detail": (("配置声明从臂反馈作为示教动作来源；仍须核对实体归属和逐帧来源"
-                        if action_source == "follower_next_state"
-                        else "配置声明主端遥操作示教来源；仍须核对实体归属和逐帧来源")
-                       if mapping_ready else "主端动作到从端反馈的实体归属尚未在采集配置中核验")},
-        "calibration": {
-            "status": "provisional" if calibration_raw else "operator_supplied_pending_audit",
-            "detail": ("当前为 CameraInfo 内参快照；训练所需相机身份、安装状态与内参仍须独立验收"
-                       if calibration_raw else "操作员填写了标定版本；仍须提供独立验收证据")},
-        "data_convention": {
-            "status": "declared_pending_audit" if convention_known else "operator_supplied_pending_audit",
-            "detail": ("已记录原始字段、顺序与单位约定；它不是训练归一化统计"
-                       if convention_known else "原始数据约定版本缺少本地来源证据，须独立核对字段、顺序与单位")},
-        "training_normalization": {
-            "status": "not_computed",
-            "required_source_split": "train", "requires_approved_source_audit": True,
-            "requires_checkpoint_binding": True,
-            "detail": "训练归一化统计仅可从通过独立审计的 train 划分计算，并将统计版本和 SHA-256 绑定 checkpoint"},
-        "independent_audit": {
-            "status": "pending",
-            "detail": "正式训练资格须由独立证据和逐 Episode 审计核准；采集声明与版本号不能授予资格"},
-    }
-    blockers = [checks[key]["detail"] for key in (
-        "teleoperation_mapping", "calibration", "data_convention", "training_normalization", "independent_audit")
-                if checks[key]["status"] != "declared_pending_audit"]
-    if not time_declared:
-        blockers.append(checks["time_domain"]["detail"])
-    declarations = {}
-    if time_declared:
-        declarations["time_domain"] = "unix_ns"
-    if mapping_ready:
-        declarations.update(
-            action_space="absolute_joint_position_7",
-            action_provenance=("teleoperation_follower_next_state"
-                               if action_source == "follower_next_state" else "human_demonstration"),
-            action_source=action_source)
-    return {"checks": checks, "blockers": blockers,
-            "declarations": declarations, "metadata_claimable": bool(mapping_ready and time_declared),
-            "training_eligibility": {"eligible": False, "status": "pending_independent_evidence_and_audit"}}
+from collection_contract import (SKILLS, ARM_TOPICS, COLLECTION_VERSION_FILES,
+    collection_version_records, provisional_collection_versions, collection_version_evidence,
+    teleoperation_ready, collection_contract_diagnostics, complete_task_metadata)
 
 
 def camera_topics(config):
@@ -382,6 +266,10 @@ def start_request(body, config, preview):
             metadata["collection_contract_status"] = (
                 "training_not_ready_unverified_teleoperation_mapping" if not teleoperation_ready(config, arm_mode)
                 else "training_not_ready_unverified_time_domain")
+    if mode == "task":
+        metadata.update({key: body[key] for key in ("calibration_version", "data_convention_version")
+                         if key in body})
+        metadata = complete_task_metadata(config, metadata)
     required_arms = ("left", "right") if mode == "task" or arm_mode == "BIMANUAL" else (arm_mode.lower(),)
     metadata["initial_conditions"] = {"source": "ros_slave_feedback",
                                       "joint_positions": preview.initial_joint_positions(required_arms)}
@@ -396,6 +284,8 @@ def annotation_request(body, preview):
     if kind in ("skill_start", "skill_complete"):
         if value not in SKILLS:
             raise ValueError("请选择固定技能")
+    elif kind == "task_complete":
+        value = "success"
     elif kind == "outcome":
         if value not in ("success", "failure"):
             raise ValueError("结果须为 success 或 failure")
@@ -415,11 +305,17 @@ def annotation_request(body, preview):
         stamp = body.get("header_stamp_ns")
         if not isinstance(topic, str) or type(stamp) is not int:
             raise ValueError("候选完成帧缺少来源话题或 Header")
+        if kind == "task_complete" and topic != TASK_COMPLETION_TOPIC:
+            raise ValueError("完整任务候选完成帧必须来自顶部相机")
         request.update(candidate=True, review_source_topic=topic, header_stamp_ns=stamp)
         return request
     if body.get("skill_result") == "success" and kind == "skill_complete":
         request["skill_result"] = "success"
     index = body.get("camera_index")
+    if kind == "task_complete":
+        if TASK_COMPLETION_TOPIC not in preview.topics:
+            raise ValueError("完整任务没有配置顶部彩色相机")
+        index = preview.topics.index(TASK_COMPLETION_TOPIC)
     if index is not None:
         if isinstance(index, bool) or not isinstance(index, int) or index not in range(3):
             raise ValueError("关联画面必须为左腕、右腕或顶部")
@@ -494,7 +390,7 @@ def handler_factory(socket_path, preview, config):
         def do_POST(self):
             path = urlsplit(self.path).path
             action = path.removeprefix("/api/")
-            if path != f"/api/{action}" or action not in ("start", "stop", "save", "discard", "annotate"):
+            if path != f"/api/{action}" or action not in ("start", "stop", "save", "discard", "annotate", "complete_and_stop"):
                 return self.respond(404, {"ok": False, "error": "未知操作"})
             origin = self.headers.get("Origin")
             if origin and origin != f"http://{self.headers.get('Host')}":
@@ -510,6 +406,9 @@ def handler_factory(socket_path, preview, config):
                     request = start_request(body, config, preview)
                 elif action == "annotate":
                     request = annotation_request(body, preview)
+                elif action == "complete_and_stop":
+                    request = annotation_request({**body, "kind": "task_complete", "value": "success"}, preview)
+                    request["action"] = action
                 elif action == "save":
                     request = {"action": action, "outcome": body.get("outcome"),
                                "save_dir": body.get("save_dir")}

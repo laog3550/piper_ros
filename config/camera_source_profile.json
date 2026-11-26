@@ -1,0 +1,81 @@
+{
+  "schema_version": "piper_fixed_camera_source/1",
+  "version_id": "piper_fixed_camera_source_v1",
+  "status": "accepted_for_raw_rgb_joint_camera_source",
+  "scope": "原始 RGB＋关节位置训练的设备身份、角色安装与内参来源；不授予整条 Episode 或几何用途资格",
+  "calibration_version": "camera_info_snapshot_20261117_v1",
+  "installation_epoch_id": "piper_camera_installation_20261110_operator_confirmed_v1",
+  "installation_policy": "沿用已确认装置；正常重启无需重新登记；更换设备、重新安装或在线参数与固定值不符时拒绝采集并提示复核。图像检查不测量紧固或几何精度。",
+  "camera_map": {
+    "path": "config/camera_map.json",
+    "sha256": "4f6e19311ce7ce1a25259e94e1745fa30e82da6a8155d86def9cd7b56dad3ca7"
+  },
+  "intrinsics": {
+    "path": "config/collection_camera_info_snapshot.20261117.json",
+    "sha256": "642474b86fbe560e00acc637eef2b7140b6b27f33fb8f73a5b3e53fec5907547"
+  },
+  "intrinsic_absolute_tolerance": 1e-06,
+  "rgb_spec": {
+    "width": 640,
+    "height": 480,
+    "encoding": "rgb8",
+    "fps": 15
+  },
+  "geometry_verified": false,
+  "evidence": {
+    "manifest": {
+      "path": "/home/mips/pi05_datas/validation/camera_fixed_profile_20261117_v1/manifest.json",
+      "sha256": "bcbadab71cac598936358e3abecaffb6caf4020e3d2b4fee1fedd51befb058cd"
+    },
+    "mount_review": {
+      "path": "/home/mips/pi05_datas/validation/camera_fixed_mount_review_20261117_v1.json",
+      "sha256": "c3b8e7a1b7c759c88efdd6c6b8ced60b6a402c1653d5b91a61b6b46fcb280fee"
+    },
+    "acceptance": {
+      "path": "/home/mips/pi05_datas/validation/camera_fixed_acceptance_20261117_v1.json",
+      "sha256": "b30eb9a60b79b27918a658608b5645ef8f05b53d3aa6f6080fb48c5826acfb17"
+    }
+  },
+  "cameras": {
+    "left_wrist": {
+      "node": "/camera_wrist_left/camera_wrist_left",
+      "rgb_topic": "/camera_wrist_left/color/image_raw",
+      "info_topic": "/camera_wrist_left/color/camera_info",
+      "frame_id": "camera_wrist_left_color_optical_frame",
+      "device_service": "/camera_wrist_left/get_device_info",
+      "device_service_type": "orbbec_camera_msgs/srv/GetDeviceInfo",
+      "model": "Orbbec Gemini 305",
+      "serial": "CV27561000MR",
+      "usb_serial": "CV27561000MR",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    },
+    "right_wrist": {
+      "node": "/camera_wrist_right/camera_wrist_right",
+      "rgb_topic": "/camera_wrist_right/color/image_raw",
+      "info_topic": "/camera_wrist_right/color/camera_info",
+      "frame_id": "camera_wrist_right_color_optical_frame",
+      "device_service": "/camera_wrist_right/get_device_info",
+      "device_service_type": "orbbec_camera_msgs/srv/GetDeviceInfo",
+      "model": "Orbbec Gemini 305",
+      "serial": "CV275610002H",
+      "usb_serial": "CV275610002H",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    },
+    "top": {
+      "node": "/camera_top/D455",
+      "rgb_topic": "/camera_top/D455/color/image_raw",
+      "info_topic": "/camera_top/D455/color/camera_info",
+      "frame_id": "D455_color_optical_frame",
+      "device_service": "/camera_top/D455/device_info",
+      "device_service_type": "realsense2_camera_msgs/srv/DeviceInfo",
+      "model": "Intel RealSense D455",
+      "serial": "338122301303",
+      "usb_serial": "250343060799",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    }
+  },
+  "review_identity": {
+    "path": "/home/mips/pi05_datas/validation/camera_fixed_identity_20261117_v1.json",
+    "sha256": "f40e599e6bc2cab5abc2d37d3cb97d1fa359fcbeb3e930b3e762138ebc5c8ccd"
+  }
+}

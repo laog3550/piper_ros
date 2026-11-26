@@ -1,0 +1,114 @@
+From 9033f1a3280ba5cd7f4b6523076da2474407ebac Mon Sep 17 00:00:00 2001
+From: Nir Azkiel <nir.azkiel@realsenseai.com>
+Date: Thu, 24 Sep 2026 09:38:13 +0300
+Subject: [PATCH] Carry the fit's last request time across the HW clock wrap so
+ global timestamps don't step at the wrap
+
+---
+ src/global_timestamp_reader.cpp               | 19 +++-----
+ .../synchronization/test-timestamps.cpp       | 44 +++++++++++++++++++
+ 2 files changed, 51 insertions(+), 12 deletions(-)
+
+diff --git a/src/global_timestamp_reader.cpp b/src/global_timestamp_reader.cpp
+index 035503bae77..577980fdb74 100644
+--- a/src/global_timestamp_reader.cpp
++++ b/src/global_timestamp_reader.cpp
+@@ -161,10 +161,7 @@ namespace librealsense
+                 a = _dest_a;
+                 b = _dest_b;
+             }
+-            if( _last_request_time - _prev_time < _time_span_ms )
+-            {
+-                dt = (_last_request_time - _prev_time) / _time_span_ms;
+-            }
++            dt = std::min( 1., std::max( 0., ( _last_request_time - _prev_time ) / _time_span_ms ) );
+         }
+         _prev_a = _dest_a * dt + _prev_a * (1 - dt);
+         _prev_b = _dest_b * dt + _prev_b * (1 - dt);
+@@ -194,14 +191,11 @@ namespace librealsense
+ 
+     void CLinearCoefficients::get_a_b(double x, double& a, double& b) const
+     {
+-        a = _dest_a;
+-        b = _dest_b;
+-        if (x - _prev_time < _time_span_ms)
+-        {
+-            double dt((x - _prev_time) / _time_span_ms);
+-            a = _dest_a * dt + _prev_a * (1 - dt);
+-            b = _dest_b * dt + _prev_b * (1 - dt);
+-        }
++        // Blend from the previous to the current coefficients over the second following the last
++        // recompute; clamp so a query before that time can't extrapolate.
++        double dt = std::min( 1., std::max( 0., ( x - _prev_time ) / _time_span_ms ) );
++        a = _dest_a * dt + _prev_a * (1 - dt);
++        b = _dest_b * dt + _prev_b * (1 - dt);
+     }
+ 
+     double CLinearCoefficients::calc_value(double x) const
+@@ -238,6 +232,7 @@ namespace librealsense
+             sample._x -= base_x;
+         }
+         _prev_time -= base_x;
++        _last_request_time -= base_x;
+         _base_sample._x -= base_x;
+         return true;
+     }
+diff --git a/unit-tests/synchronization/test-timestamps.cpp b/unit-tests/synchronization/test-timestamps.cpp
+index 8bc5bfce27e..ad0592806c7 100644
+--- a/unit-tests/synchronization/test-timestamps.cpp
++++ b/unit-tests/synchronization/test-timestamps.cpp
+@@ -10,6 +10,8 @@
+ #include "../catch.h"
+ #include <src/global_timestamp_reader.h>
+ #include <vector>
++#include <cmath>
++#include <algorithm>
+ 
+ using namespace librealsense;
+ 
+@@ -166,3 +168,45 @@ TEST_CASE( "refit_from_samples_across_wrap", "[global-timestamp]" )
+         CHECK( query( coefs, t ) == Catch::Approx( to_sys_ms( t ) ).margin( 0.001 ) );
+     }
+ }
++
++// The real clock model is never the identity: the device clock drifts against the host and every
++// clock-sync sample carries a little latency jitter, so consecutive fits differ slightly and
++// calc_value blends the previous and current coefficients over the second after each sample. Frames
++// keep being converted between samples (they set the fit's last request time), so the first sample
++// after the wrap must carry that time across the epoch too - otherwise the blend extrapolates from a
++// request time one full wrap period away and the converted frames step by seconds.
++TEST_CASE( "wrap_with_drifting_fit_and_frames_between_samples", "[global-timestamp]" )
++{
++    const double drift = 1.00005;               // device clock 50 ppm fast vs. host
++    const double offset_ms = 1.7e12;            // host epoch
++    auto sys_ms = [&]( uint64_t ts_usec, int jitter_ms ) {
++        return ts_usec * USEC_TO_MSEC * drift + offset_ms + jitter_ms;
++    };
++
++    CLinearCoefficients coefs( 15 );
++    const uint64_t poll_usec = 1000000;         // steady-state clock-sync interval
++    const uint64_t frame_usec = 66667;          // 15 fps
++    uint64_t ts = WRAP_USEC - 20 * poll_usec;
++    bool is_ready = false;
++    double max_err = 0;
++    for( int poll = 0; poll < 40; ++poll, ts += poll_usec )
++    {
++        // Irregular sample latency (-3..3 ms) so consecutive fits differ, as they do in practice
++        int jitter = ( poll * 37 ) % 7 - 3;
++        if( is_ready )
++            coefs.update_samples_base( to_hw_ms( ts ) );
++        coefs.add_value( CSample( to_hw_ms( ts ), sys_ms( ts, jitter ) ) );
++        is_ready = true;
++        if( poll < 3 )
++            continue;
++        // Frames arriving until the next poll
++        for( uint64_t f = ts + frame_usec; f < ts + poll_usec; f += frame_usec )
++        {
++            double err = std::fabs( query( coefs, f ) - sys_ms( f, 0 ) );
++            max_err = std::max( max_err, err );
++            // Latency jitter is a few ms; anything beyond that is the fit misbehaving
++            CHECK( err < 10. );
++        }
++    }
++    CHECK( max_err < 10. );
++}

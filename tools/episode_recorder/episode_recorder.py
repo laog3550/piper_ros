@@ -24,15 +24,17 @@ import rclpy
 from piper_msgs.srv import StartEpisode
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from completion_validation import (supports_source_validation, validate_completion,
+from completion_validation import (TASK_COMPLETION_TOPIC, supports_source_validation, validate_completion,
                                    header_receive_ns, recorded_image_preview)
 from startup_readiness import StartupReadiness
+from camera_sync import rgb_subscription_qos
+from collection_contract import complete_task_metadata
 from vlm_annotations import (required_text, validate_annotation, validate_plan,
                              validate_plan_link, validate_skill_context)
 
 
 SKILLS = ("pick_and_place_banana_in_box", "flip_box_lid_bimanual", "latch_box_lid_bimanual")
-ANNOTATION_KINDS = ("skill_start", "skill_complete", "outcome", "recovery_trigger",
+ANNOTATION_KINDS = ("skill_start", "skill_complete", "task_complete", "outcome", "recovery_trigger",
                     "hold_start", "hold_end")
 CLOCK_STEP_THRESHOLD_NS = 50_000_000
 # The socket loop is also the only place that services the live master-target
@@ -43,7 +45,7 @@ LIVE_STALE_FRESHNESS_NS = 100_000_000
 RECORDER_STATUS_POLL_SEC = 0.05
 
 
-def drain_ros_callbacks(node, limit=32, budget_sec=0.005):
+def drain_ros_callbacks(node, limit=256, budget_sec=0.02):
     """Bound callback work while draining more than one source per socket poll."""
     executor = rclpy.get_global_executor()
     executor.add_node(node)
@@ -112,7 +114,7 @@ def write_qos_overrides(path, topics, depth):
 
 def add_save_outcome_annotation(metadata, outcome, reviewed_at_unix_ns):
     """Record a human save-time result without pretending it was marked during recording."""
-    if metadata.get("schema_version") != 2 or metadata.get("mode") != "skill":
+    if metadata.get("schema_version") != 2 or metadata.get("mode") not in ("skill", "task"):
         return
     if outcome not in ("success", "failure"):
         return
@@ -138,13 +140,14 @@ def require_verified_skill_completion(metadata, outcome):
 
 def assess_training_eligibility(metadata, outcome):
     """Report the SFT frame gate without blocking raw episode preservation."""
-    if metadata.get("schema_version") != 2 or metadata.get("mode") != "skill":
+    task_mode = metadata.get("mode") == "task"
+    if metadata.get("schema_version") != 2 or metadata.get("mode") not in ("skill", "task"):
         return {"eligible": False, "status": "not_skill_episode", "reasons": []}
     if outcome != "success":
         return {"eligible": False, "status": "not_success", "reasons": []}
     completes = [item for item in metadata.get("annotations", [])
-                 if item.get("kind") == "skill_complete"]
-    if len(completes) != 1 or completes[0].get("value") != metadata.get("skill"):
+                 if item.get("kind") == ("task_complete" if task_mode else "skill_complete")]
+    if len(completes) != 1 or completes[0].get("value") != ("success" if task_mode else metadata.get("skill")):
         return {"eligible": False, "status": "completion_pending",
                 "reasons": ["缺少唯一且与当前技能匹配的已确认完成帧"]}
     item = completes[0]
@@ -163,23 +166,29 @@ def assess_training_eligibility(metadata, outcome):
                                                   "causal_follower_next_state_v1"):
             reasons.append("完成帧对齐策略不匹配")
         frames = proof.get("contiguous_frames")
-        if type(frames) is not int or frames < 16:
-            reasons.append(f"完成帧所在连续片段 {frames} 帧，少于 16")
+        minimum = 31 if task_mode else 16
+        if type(frames) is not int or frames < minimum:
+            reasons.append(f"完成帧所在连续片段 {frames} 帧，少于 {minimum}")
     if reasons:
         return {"eligible": False, "status": "sft_frame_gate_failed", "reasons": reasons}
     return {"eligible": False, "status": "sft_frame_gate_passed",
-            "frame_gate_passed": True, "scope": "completion_frame_only",
+            "frame_gate_passed": True, "scope": "complete_task" if task_mode else "completion_frame_only",
             "reasons": ["完成帧门禁通过，仍须独立来源验收、数据集划分和训练统计检查"]}
 
 
 def required_topics_for_episode(topics, mode, metadata):
     """Require action/state from the executing arm; retain other streams as optional context."""
     arm_mode = metadata.get("arm_mode") if isinstance(metadata, dict) else None
-    if mode != "skill" or arm_mode not in ("LEFT", "RIGHT"):
-        return list(topics)
-    inactive = "right" if arm_mode == "LEFT" else "left"
-    return [topic for topic in topics if not topic.startswith((
-        f"/piper_direct/{inactive}/", f"/piper_vector/{inactive}/"))]
+    required = list(topics)
+    if mode == "skill" and arm_mode in ("LEFT", "RIGHT"):
+        inactive = "right" if arm_mode == "LEFT" else "left"
+        required = [topic for topic in required if not topic.startswith((
+            f"/piper_direct/{inactive}/", f"/piper_vector/{inactive}/"))]
+    if isinstance(metadata, dict) and metadata.get("action_source") == "follower_next_state":
+        required = [topic for topic in required if not (
+            topic.startswith(("/piper_direct/", "/piper_vector/"))
+            and topic.endswith("/master_target"))]
+    return required
 
 
 def inspect_bag(bag_dir, topics, frame_topics=(), expected_fps=None, required_topics=None):
@@ -231,6 +240,9 @@ def inspect_bag(bag_dir, topics, frame_topics=(), expected_fps=None, required_to
         period = round(1_000_000_000 / fps) if fps else (statistics.median(positive) if positive else None)
         frame_stats[topic] = {
             "frames": len(values),
+            "configured_fps": fps,
+            "observed_fps": (round((len(values) - 1) * 1e9 / (values[-1] - values[0]), 6)
+                             if len(values) >= 2 and values[-1] > values[0] else None),
             "first_header_stamp_ns": values[0] if values else None,
             "last_header_stamp_ns": values[-1] if values else None,
             "non_increasing_stamps": sum(delta <= 0 for delta in deltas),
@@ -427,6 +439,7 @@ def recorded_frame_before_header(bag_dir, topic, boundary_ns, start_ns, stop_ns)
 
 class Recorder:
     def __init__(self, config):
+        self.config = copy.deepcopy(config)
         self.gripper_calibration_path = config.get("gripper_calibration_path")
         self.root = Path(config["output_dir"]).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -450,9 +463,10 @@ class Recorder:
                 or not set(self.frame_topics).issubset(self.topics)):
             raise ValueError("frame_topics 必须是 topics 的无重复子集")
         if not isinstance(self.expected_fps, dict) or not set(self.expected_fps).issubset(self.frame_topics) or any(
-            not isinstance(rate, (int, float)) or rate <= 0 for rate in self.expected_fps.values()
+            isinstance(rate, bool) or not isinstance(rate, (int, float))
+            or not math.isfinite(rate) or rate <= 0 for rate in self.expected_fps.values()
         ):
-            raise ValueError("expected_fps 只能为 frame_topics 指定正数帧率")
+            raise ValueError("expected_fps 须为各 frame_topics 独立指定有限正数帧率")
         self.min_free_bytes = int(float(config.get("min_free_gb", 1)) * 1_000_000_000)
         self.timeout = float(config.get("startup_timeout_sec", 15))
         self._last_clock_offset_ns = None
@@ -491,6 +505,14 @@ class Recorder:
                 raise ValueError(f"{name} 必须为 0 至 100 的正数")
         if self.max_source_skew_ms < self.max_camera_skew_ms:
             raise ValueError("max_source_skew_ms 不能小于 max_camera_skew_ms")
+        self.camera_sync_startup_sec = config.get('camera_sync_startup_sec', 5.0)
+        if (isinstance(self.camera_sync_startup_sec, bool)
+                or not isinstance(self.camera_sync_startup_sec, (int, float))
+                or not math.isfinite(self.camera_sync_startup_sec)
+                or not 0.1 <= self.camera_sync_startup_sec <= 10):
+            raise ValueError('camera_sync_startup_sec 必须为 0.1～10 秒的有限数值')
+        self._camera_sync_monitor = None
+        self._camera_subscriptions = []
         self._master_monitor = {}
         self._master_subscriptions = []
         self.socket_path = Path(config.get("socket_path", str(self.root / "recorder.sock"))).expanduser().resolve()
@@ -599,6 +621,11 @@ class Recorder:
 
     def _graph_ready(self, node_name):
         publishers = self._publisher_snapshot()
+        camera_binding = self.metadata.get("task_metadata", {}).get("camera_source_profile")
+        if camera_binding:
+            for topic, expected in camera_binding["live_check"]["publishers"].items():
+                if publishers.get(topic) != expected:
+                    raise ValueError(f"{topic}：相机在身份复核后重新启动，请重新开始录制以自动核对")
         for topic in self.metadata.get("required_topics", self.topics):
             subs = self.node.get_subscriptions_info_by_topic(topic)
             if not publishers[topic] or not any(info.node_name == node_name for info in subs):
@@ -612,6 +639,7 @@ class Recorder:
                   or topic.endswith('/color/camera_info')
                   or (topic.startswith('/piper_vector/') and topic.endswith('/slave_feedback'))]
         self._startup_subscriptions = []
+        self._startup_rgb_subscriptions = []
         if not topics:
             return StartupReadiness(())
         from rclpy.serialization import deserialize_message
@@ -626,21 +654,55 @@ class Recorder:
                     or not all(math.isfinite(value) for value in message.position)):
                 raise ValueError('从臂反馈不完整、过期或数值无效')
 
-        monitor = StartupReadiness(topics, validate_vector)
+        from to_lerobot import CAMERAS
+        arm_mode = self.metadata.get('task_metadata', {}).get('arm_mode')
+        roles = (('top_rgb', 'left_wrist_rgb', 'right_wrist_rgb') if arm_mode == 'BIMANUAL' else
+                 ('top_rgb', f'{arm_mode.lower()}_wrist_rgb') if arm_mode in ('LEFT', 'RIGHT') else ())
+        camera_topics = [CAMERAS[role] for role in roles if CAMERAS[role] in topics]
+        monitor = StartupReadiness(
+            topics, validate_vector, camera_topics=camera_topics,
+            max_camera_skew_ms=getattr(self, 'max_camera_skew_ms', 40),
+            camera_sync_startup_sec=getattr(self, 'camera_sync_startup_sec', 5.0))
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         for topic in topics:
             msgtype = ('piper_msgs/msg/PiperArmVector' if topic.startswith('/piper_vector/') else
                        'sensor_msgs/msg/CameraInfo' if topic.endswith('/camera_info') else
                        'sensor_msgs/msg/Image')
-            self._startup_subscriptions.append(self.node.create_subscription(
+            subscription_qos = rgb_subscription_qos(self.node, topic) if topic in camera_topics else qos
+            if topic in camera_topics:
+                monitor.camera_sync.subscription_reliability[topic] = subscription_qos.reliability.name
+            subscription = self.node.create_subscription(
                 get_message(msgtype), topic, lambda raw, topic=topic: monitor.observe(topic, raw),
-                qos, raw=True))
+                subscription_qos, raw=True)
+            self._startup_subscriptions.append(subscription)
+            if topic in camera_topics:
+                self._startup_rgb_subscriptions.append(subscription)
         return monitor
 
-    def _clear_startup_monitor(self):
+    def _clear_startup_monitor(self, keep_cameras=False):
         for subscription in getattr(self, '_startup_subscriptions', ()):
-            self.node.destroy_subscription(subscription)
+            if keep_cameras and subscription in self._startup_rgb_subscriptions:
+                self._camera_subscriptions.append(subscription)
+            else:
+                self.node.destroy_subscription(subscription)
         self._startup_subscriptions = []
+        self._startup_rgb_subscriptions = []
+        if not keep_cameras:
+            for subscription in getattr(self, '_camera_subscriptions', ()):
+                self.node.destroy_subscription(subscription)
+            self._camera_subscriptions = []
+            self._camera_sync_monitor = None
+
+    def _update_camera_sync(self):
+        monitor = getattr(self, '_camera_sync_monitor', None)
+        if monitor is None or self.metadata.get('state') != 'recording':
+            return
+        monitor.advance(time.time_ns())
+        self.metadata['camera_sync_monitor'] = monitor.summary()
+        now = time.monotonic_ns()
+        if now - getattr(self, '_camera_sync_last_write_ns', 0) >= 1_000_000_000:
+            self._write_current()
+            self._camera_sync_last_write_ns = now
 
     def start(self, request):
         if self.current is not None:
@@ -659,6 +721,8 @@ class Recorder:
         if not isinstance(fields, dict):
             raise ValueError("metadata 必须是 JSON 对象")
         fields = dict(fields)
+        if mode == "task":
+            fields = complete_task_metadata(self.config, fields)
         if getattr(self, "gripper_calibration_path", None):
             fields["gripper_calibration_evidence"] = gripper_calibration_evidence(self.gripper_calibration_path)
         if mode == "skill" and "vlm" not in fields and skill not in SKILLS:
@@ -687,6 +751,20 @@ class Recorder:
         if free < self.min_free_bytes:
             raise ValueError(f"剩余磁盘空间不足: {free} 字节")
         self._publisher_snapshot()
+        if getattr(self, "config", {}).get("camera_profile_path"):
+            from camera_source_profile import load_profile, verify_live
+            profile = load_profile(self.config["camera_profile_path"])
+            if fields.get("calibration_version") != profile["calibration_version"]:
+                raise ValueError("所选内参版本与固定相机参数文件不一致")
+            identity = verify_live(self.node, profile)
+            fields["camera_source_profile"] = {"path": profile["_path"], "sha256": profile["_sha256"],
+                                                "live_check": identity}
+            checks = fields.setdefault("collection_contract_checks", {})
+            previous = checks.get("calibration", {}).get("detail")
+            checks["calibration"] = {"status": "verified", "scope": "raw_rgb_joint_camera_source_only",
+                                      "detail": "在线设备、角色发布者及内参与固定配置一致；离线仍核对本条实际 CameraInfo"}
+            fields["collection_contract_blockers"] = [
+                item for item in fields.get("collection_contract_blockers", []) if item != previous]
         self.ready_monotonic_ns = None
         self.deadline_monotonic_ns = None
         self.current = self.staging / uuid.uuid4().hex
@@ -730,7 +808,7 @@ class Recorder:
         self._write_current()
         self._master_monitor = {}
         self._master_subscriptions = []
-        if getattr(self, "auto_trim_stale_tail", False) and mode == "skill":
+        if getattr(self, "auto_trim_stale_tail", False) and mode in ("skill", "task"):
             from piper_msgs.msg import PiperArmVector
             from rclpy.qos import QoSProfile, ReliabilityPolicy
             # This is a latest-state monitor, not the archival subscriber.
@@ -769,22 +847,27 @@ class Recorder:
         startup_error = None
         readiness = None
         try:
-            readiness = self._start_data_monitor()
             while time.monotonic() < deadline:
                 if self.process.poll() is not None:
                     break
-                time.sleep(0.02)
+                time.sleep(0.001)
                 drain_ros_callbacks(self.node)
                 try:
                     ready_graph = self._graph_ready(node_name)
                 except ValueError as error:
                     startup_error = str(error)
                     break
+                if ready_graph and readiness is None:
+                    readiness = self._start_data_monitor()
                 if ready_graph and (self.current / "bag").is_dir() and readiness.ready(self.current / "bag"):
-                    self.metadata["startup_data_readiness"] = readiness.evidence()
+                    self.metadata["startup_data_readiness"] = copy.deepcopy(readiness.evidence())
                     self.metadata["state"] = "recording"
                     ready = time.time_ns()
                     self.metadata["ready_at_unix_ns"] = ready
+                    if readiness.camera_sync.enabled:
+                        self._camera_sync_monitor = readiness.camera_sync
+                        self._camera_sync_monitor.begin(ready)
+                        self._camera_sync_last_write_ns = time.monotonic_ns()
                     self._last_clock_offset_ns = ready - time.monotonic_ns()
                     self.metadata["clock_adjustments"] = []
                     if self.metadata.get("schema_version") == 2 and mode == "task":
@@ -803,9 +886,12 @@ class Recorder:
         except (ValueError, OSError) as error:
             startup_error = str(error)
         finally:
-            self._clear_startup_monitor()
+            self._clear_startup_monitor(keep_cameras=self.metadata['state'] == 'recording'
+                                        and self._camera_sync_monitor is not None)
         if not startup_error and readiness is not None and readiness.last_error:
             startup_error = "来源数据未就绪：" + readiness.last_error
+        if readiness is not None:
+            self.metadata['startup_data_readiness'] = copy.deepcopy(readiness.evidence())
         self._terminate()
         self.metadata["state"] = "failed"
         self.metadata["error"] = startup_error or "rosbag2 未在超时内订阅全部配置话题；见 rosbag.log"
@@ -825,8 +911,17 @@ class Recorder:
         if kind in ("hold_start", "hold_end") and state != "recording":
             raise ValueError("保持意图只能在录制中标注")
         post_review = state == "stopped"
-        if post_review and (self.metadata.get("mode") != "skill" or kind != "skill_complete"):
-            raise ValueError("停止后仅可复核原子技能完成帧；结果请在保存时选择")
+        completion_kind = "task_complete" if self.metadata.get("mode") == "task" else "skill_complete"
+        if post_review and kind != completion_kind:
+            raise ValueError("停止后仅可复核当前类型的完成帧；结果请在保存时选择")
+        if kind == "task_complete":
+            if self.metadata.get("mode") != "task" or value != "success":
+                raise ValueError("task_complete 仅用于完整任务，value 必须为 success")
+            if any(item.get("kind") == kind for item in self.metadata["annotations"]):
+                raise ValueError("完整任务完成帧不能重复标注")
+            if not post_review and (request.get("source_topic") is None
+                                    or request.get("header_stamp_ns") is None):
+                raise ValueError("完整任务完成标记必须关联当前彩色相机帧")
         if state == "recording" and self.metadata.get("mode") == "skill" and kind == "outcome":
             raise ValueError("原子技能结果请在录制结束后选择")
         if state == "recording" and self.metadata.get("mode") == "skill" and kind == "skill_complete":
@@ -921,6 +1016,11 @@ class Recorder:
         if topic is not None and (topic not in self.frame_topics or
                                   not isinstance(stamp, int) or isinstance(stamp, bool) or stamp <= 0):
             raise ValueError("完成帧来源必须是配置中的图像话题及有效 Header 时间戳")
+        if kind == "task_complete" and topic != TASK_COMPLETION_TOPIC:
+            raise ValueError("完整任务完成帧必须绑定顶部彩色相机 Header")
+        if (kind == "task_complete" and not post_review
+                and stamp < self.metadata.get("ready_at_unix_ns", 0)):
+            raise ValueError("当前预览仍是录制就绪前画面，请等待新画面再完成并停止")
         annotation = {"kind": kind, "value": value}
         if kind == "skill_complete" and not post_review:
             annotation["skill_result"] = "success"
@@ -973,6 +1073,8 @@ class Recorder:
             annotation["frame_resolution_required"] = kind == "skill_complete"
         self.metadata["active_skill"] = next_active
         self.metadata["annotations"].append(annotation)
+        if kind == "task_complete" and post_review:
+            self._trim_task_completion()
         if kind == "skill_complete" and self.metadata["mode"] == "task" and next_active is not None:
             self.metadata["annotations"].append({
                 "kind": "skill_start", "value": next_active,
@@ -983,13 +1085,108 @@ class Recorder:
             "event": "annotation", **annotation}, ensure_ascii=False)))
         return {"annotation": annotation, "active_skill": next_active}
 
+    def complete_and_stop(self, request):
+        if self.metadata.get("state") != "recording" or self.metadata.get("mode") != "task":
+            raise ValueError("完成并停止仅用于正在录制的完整任务")
+        self.annotate({**request, "kind": "task_complete", "value": "success"})
+        return self.stop(reason="task_complete")
+
+    def _trim_task_completion(self):
+        if self.metadata.get("mode") != "task":
+            return
+        markers = [a for a in self.metadata.get("annotations", [])
+                   if a.get("kind") == "task_complete" and a.get("verified_in_bag") is True]
+        if len(markers) != 1:
+            return
+        marker = markers[0]
+        boundary = marker.get("alignment_reference_timestamp_ns",
+                              (marker.get("source_validation") or {}).get("alignment_reference_timestamp_ns",
+                                                                          marker["header_stamp_ns"]))
+        ready = self.metadata["ready_at_unix_ns"]
+        raw_stop = self.metadata.get("raw_stopped_at_unix_ns", self.metadata["stopped_at_unix_ns"])
+        if not ready <= boundary <= raw_stop:
+            return
+        self.metadata.update(raw_stopped_at_unix_ns=raw_stop, stopped_at_unix_ns=boundary,
+                             trim_boundary_ns=boundary, trimmed_tail_ns=raw_stop - boundary,
+                             auto_trim_source="task_complete_camera_header",
+                             recorded_duration_sec=round((boundary - ready) / 1e9, 3))
+
+    def _prepare_task_stale_completion(self):
+        """Select a real terminal frame; save-time success confirms this task convention."""
+        metadata = self.metadata
+        if (metadata.get("schema_version") != 2 or metadata.get("mode") != "task"
+                or metadata.get("stop_reason") != "stale_tail"
+                or metadata.get("auto_trim_stale_tail") is not True
+                or any(a.get("kind") == "task_complete" for a in metadata.get("annotations", []))):
+            return
+        boundary = metadata.get("trim_boundary_ns")
+        boundaries = metadata.get("auto_trim_stale_boundaries") or {}
+        if (metadata.get("auto_trim_source") != "terminal_stale_master_target"
+                or metadata.get("task_metadata", {}).get("arm_mode") != "BIMANUAL"
+                or set(boundaries) != {"left", "right"}
+                or type(boundary) is not int
+                or boundary != metadata.get("stopped_at_unix_ns")
+                or not metadata["ready_at_unix_ns"] < boundary <= metadata.get("raw_stopped_at_unix_ns", boundary)
+                or any(type(row.get("last_valid_header_ns")) is not int for row in boundaries.values())
+                or boundary != max(row["last_valid_header_ns"] for row in boundaries.values())
+                or not supports_source_validation(metadata)):
+            raise ValueError("完整任务缺少已核验的双臂 stale 裁剪边界，不能自动标记完成")
+        topics = [topic for topic in self.frame_topics if topic.endswith('/color/image_raw')]
+        if TASK_COMPLETION_TOPIC not in topics:
+            raise ValueError("完整任务没有配置顶部彩色相机帧话题")
+        proof = validate_completion(
+            self.current, metadata, TASK_COMPLETION_TOPIC, boundary, candidate_topics=topics,
+            max_camera_skew_ms=getattr(self, "max_camera_skew_ms", 40),
+            max_source_skew_ms=getattr(self, "max_source_skew_ms", 40))
+        received = header_receive_ns(self.current / "bag", proof["source_topic"], proof["header_stamp_ns"])
+        metadata["auto_completion_candidate"] = {
+            "candidate_origin": "task_stale_tail_last_valid_camera",
+            "source_topic": proof["source_topic"], "header_stamp_ns": proof["header_stamp_ns"],
+            "alignment_reference_timestamp_ns": proof["alignment_reference_timestamp_ns"],
+            "source_validation": proof, "verified_in_bag": True,
+            "matched_offset_sec": round((received - metadata["ready_at_unix_ns"]) / 1e9, 3),
+            "contiguous_frames": proof["contiguous_frames"], "window_count": proof["window_count"],
+            "selection_policy": proof["selection_policy"], "boundary_ns": boundary}
+        metadata["task_completion_policy"] = "stale_tail_last_valid_top_camera_confirmed_on_success_v2"
+        metadata["completion_review_required"] = False
+        metadata.pop("auto_completion_error", None)
+
+    def _confirm_task_stale_completion(self, outcome):
+        """Failure, unknown and duration-limit saves never manufacture task success."""
+        metadata = self.metadata
+        if (outcome != "success" or metadata.get("schema_version") != 2
+                or metadata.get("mode") != "task" or metadata.get("stop_reason") != "stale_tail"
+                or metadata.get("auto_trim_stale_tail") is not True
+                or any(a.get("kind") == "task_complete" for a in metadata.get("annotations", []))):
+            return
+        candidate = metadata.get("auto_completion_candidate") or {}
+        proof = candidate.get("source_validation") or {}
+        if (candidate.get("candidate_origin") != "task_stale_tail_last_valid_camera"
+                or candidate.get("source_topic") != TASK_COMPLETION_TOPIC
+                or candidate.get("verified_in_bag") is not True
+                or not proof or candidate.get("source_validation_error")
+                or proof.get("source_topic") != candidate.get("source_topic")
+                or proof.get("header_stamp_ns") != candidate.get("header_stamp_ns")
+                or proof.get("boundary_ns") != metadata.get("trim_boundary_ns")
+                or not 0 <= proof.get("selected_lookback_ns", -1) <= 100_000_000):
+            return
+        metadata.setdefault("annotations", []).append({
+            "kind": "task_complete", "value": "success", "annotation_origin": "save_selection",
+            "reviewed_at_unix_ns": time.time_ns(), "completion_basis": "stale_tail_last_valid_camera",
+            "source_topic": candidate["source_topic"], "header_stamp_ns": candidate["header_stamp_ns"],
+            "alignment_reference_timestamp_ns": proof["alignment_reference_timestamp_ns"],
+            "verified_in_bag": True, "source_validation": copy.deepcopy(proof),
+            "matched_offset_sec": candidate["matched_offset_sec"]})
+        self._trim_task_completion()
+
     def recheck_completion(self):
         """Recheck the same human-confirmed image without moving its timestamp."""
         if self.current is None or self.metadata.get("state") != "stopped":
             raise ValueError("只能重新校验停止后待保存的完成帧")
-        markers = [a for a in self.metadata.get("annotations", []) if a.get("kind") == "skill_complete"]
-        if self.metadata.get("mode") != "skill" or len(markers) != 1:
-            raise ValueError("须有唯一已确认的原子技能完成帧")
+        kind = "task_complete" if self.metadata.get("mode") == "task" else "skill_complete"
+        markers = [a for a in self.metadata.get("annotations", []) if a.get("kind") == kind]
+        if len(markers) != 1:
+            raise ValueError("须有唯一已确认的当前类型完成帧")
         item = markers[0]
         topic, stamp = item.get("source_topic"), item.get("header_stamp_ns")
         if topic not in self.frame_topics or type(stamp) is not int:
@@ -1023,6 +1220,7 @@ class Recorder:
         return {"annotation": item, "active_skill": self.metadata.get("active_skill")}
 
     def _terminate(self):
+        self._update_camera_sync()
         if self.process and self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGINT)
             try:
@@ -1039,6 +1237,7 @@ class Recorder:
                 except Exception:
                     pass
         self._master_subscriptions = []
+        self._clear_startup_monitor()
 
     def _close_open_holds(self, end_ns, reason):
         for segment in self.metadata.get("hold_segments", []):
@@ -1051,6 +1250,7 @@ class Recorder:
         if self.current is None or self.metadata["state"] != "recording":
             raise ValueError("没有正在录制的 Episode")
         self._sample_clock()
+        self._update_camera_sync()
         self._close_open_holds(time.time_ns(), "recording_stopped")
         if self.process is None or self.process.poll() is not None:
             self.metadata["state"] = "interrupted"
@@ -1060,7 +1260,7 @@ class Recorder:
         stopped = time.time_ns()
         self.metadata["stop_reason"] = reason
         if (getattr(self, "auto_trim_stale_tail", False)
-                and self.metadata.get("mode") == "skill"
+                and self.metadata.get("mode") in ("skill", "task")
                 and self.metadata.get("schema_version") == 2):
             now_ns = time.monotonic_ns()
             monitor = {}
@@ -1096,8 +1296,8 @@ class Recorder:
             auto_trim = (reason == "stale_tail"
                          and getattr(self, "auto_trim_stale_tail", False)
                          and self.metadata.get("schema_version") == 2
-                         and self.metadata.get("mode") == "skill"
-                         and self.metadata.get("skill") in SKILLS)
+                         and (self.metadata.get("mode") == "task" or (
+                             self.metadata.get("mode") == "skill" and self.metadata.get("skill") in SKILLS)))
             arm_mode = self.metadata.get("task_metadata", {}).get("arm_mode")
             stale_boundary = None
             action_anchor = None
@@ -1108,7 +1308,8 @@ class Recorder:
                 boundaries = {arm: terminal_stale_master_target(
                     self.current / "bag", arm, ready, stop_requested) for arm in arms}
                 if all(boundaries.values()):
-                    boundary = min(item["last_valid_header_ns"] for item in boundaries.values())
+                    choose_boundary = max if self.metadata.get("mode") == "task" else min
+                    boundary = choose_boundary(item["last_valid_header_ns"] for item in boundaries.values())
                     raw_stopped = self.metadata["stopped_at_unix_ns"]
                     self.metadata["raw_stopped_at_unix_ns"] = raw_stopped
                     self.metadata["trim_boundary_ns"] = boundary
@@ -1127,7 +1328,8 @@ class Recorder:
                     self.metadata["auto_trim_error"] = "未找到可确认的末尾 stale 边界，未裁切"
             if self.metadata.get("schema_version") == 2:
                 for item in list(self.metadata.get("annotations", [])):
-                    if item.get("kind") != "skill_complete" or item.get("skill_result") != "success":
+                    if not (item.get("kind") == "task_complete" or (
+                            item.get("kind") == "skill_complete" and item.get("skill_result") == "success")):
                         continue
                     try:
                         if not recorded_header_exists(
@@ -1148,7 +1350,7 @@ class Recorder:
                                 item["source_validation_error"] = str(error)
                                 item["source_validation_details"] = getattr(error, "details", {})
                     except (ValueError, KeyError, sqlite3.Error) as error:
-                        if self.metadata.get("mode") == "skill":
+                        if self.metadata.get("mode") == "skill" or item.get("kind") == "task_complete":
                             item["verified_in_bag"] = False
                             item["frame_verification_error"] = str(error)
                             self.metadata["completion_review_required"] = True
@@ -1158,6 +1360,13 @@ class Recorder:
                         item["frame_verification_error"] = str(error)
                         item.pop("source_topic", None)
                         item.pop("header_stamp_ns", None)
+            self._trim_task_completion()
+            if reason == "stale_tail" and self.metadata.get("mode") == "task":
+                try:
+                    self._prepare_task_stale_completion()
+                except (ValueError, sqlite3.Error) as error:
+                    self.metadata["auto_completion_error"] = str(error)
+                    self.metadata["completion_review_required"] = True
             if (reason in ("duration_limit", "stale_tail")
                     and self.metadata.get("schema_version") == 2
                     and self.metadata.get("mode") == "skill"
@@ -1301,10 +1510,6 @@ class Recorder:
             if outcome is not None and outcome != annotation["outcome"]:
                 raise ValueError("结果标签与人工标注不一致")
             outcome = annotation["outcome"]
-        self.metadata["completion_validation"] = assess_training_eligibility(self.metadata, outcome)
-        self.metadata["training_eligibility"] = {
-            "eligible": False, "status": "pending_independent_evidence_and_audit",
-            "reasons": ["原始采集保存不授予 SFT 导出或训练资格"]}
         if save_dir is not None and (not isinstance(save_dir, str) or not save_dir.strip()
                                      or not Path(save_dir).expanduser().is_absolute()):
             raise ValueError("save_dir 必须为非空的绝对目录路径")
@@ -1328,6 +1533,11 @@ class Recorder:
             if shutil.disk_usage(destination_root).free < required + self.min_free_bytes:
                 raise ValueError("目标磁盘剩余空间不足以保存 Episode")
         previous = copy.deepcopy(self.metadata)
+        self._confirm_task_stale_completion(outcome)
+        self.metadata["completion_validation"] = assess_training_eligibility(self.metadata, outcome)
+        self.metadata["training_eligibility"] = {
+            "eligible": False, "status": "pending_independent_evidence_and_audit",
+            "reasons": ["原始采集保存不授予 SFT 导出或训练资格"]}
         self.metadata["state"] = "saved"
         self.metadata["episode_number"] = number
         self.metadata["outcome"] = outcome
@@ -1415,7 +1625,7 @@ class Recorder:
         if self.current is None or self.metadata.get('state') != 'stopped':
             raise ValueError('停止后才能查看已录制的完成画面')
         confirmed = [a for a in self.metadata.get('annotations', [])
-                     if a.get('kind') == 'skill_complete']
+                     if a.get('kind') == ('task_complete' if self.metadata.get('mode') == 'task' else 'skill_complete')]
         frame = confirmed[0] if len(confirmed) == 1 else self.metadata.get('auto_completion_candidate')
         if not frame or frame.get('source_topic') not in self.frame_topics:
             raise ValueError('没有可复核的完成画面')
@@ -1451,6 +1661,7 @@ class Recorder:
         if self.current is not None:
             if self.metadata["state"] == "recording":
                 self._sample_clock()
+                self._update_camera_sync()
             if self.process and self.process.poll() is not None and self.metadata["state"] == "recording":
                 self.metadata["state"] = "interrupted"
                 self.metadata["error"] = "rosbag2 意外退出"
@@ -1463,9 +1674,9 @@ class Recorder:
                 self._terminate()
             if (self.metadata["state"] == "recording"
                     and getattr(self, "auto_trim_stale_tail", False)
-                    and self.metadata.get("mode") == "skill"
+                    and self.metadata.get("mode") in ("skill", "task")
                     and self.metadata.get("schema_version") == 2
-                    and self.metadata.get("skill") in SKILLS):
+                    and (self.metadata.get("mode") == "task" or self.metadata.get("skill") in SKILLS)):
                 elapsed = self._terminal_stale_elapsed_ns(time.monotonic_ns())
                 if elapsed >= int(getattr(self, "stale_stop_grace_sec", 1.0) * 1_000_000_000):
                     return self.stop(reason="stale_tail")
@@ -1599,7 +1810,7 @@ def serve(config):
         while running:
             # Only recording has multiple high-rate monitor inputs. Idle polling
             # must not busy-probe an empty executor dozens of times per cycle.
-            drain_ros_callbacks(recorder.node, limit=8 if recorder.process is not None else 1)
+            drain_ros_callbacks(recorder.node, limit=256 if recorder.process is not None else 1)
             try:
                 connection, _ = server.accept()
             except socket.timeout:
@@ -1611,7 +1822,7 @@ def serve(config):
                     action = request.pop("action")
                     if action not in ("start", "stop", "save", "discard", "status", "list",
                                       "plan_create", "plans", "vlm_export", "annotate", "recheck_completion",
-                                      "completion_preview"):
+                                      "completion_preview", "complete_and_stop"):
                         raise ValueError("未知操作")
                     if action == "start":
                         result = recorder.start(request)
@@ -1626,6 +1837,8 @@ def serve(config):
                         result = recorder.export_vlm()
                     elif action == "annotate":
                         result = recorder.annotate(request)
+                    elif action == "complete_and_stop":
+                        result = recorder.complete_and_stop(request)
                     else:
                         result = getattr(recorder, action)()
                     response = {"ok": True, "result": result}
@@ -1641,7 +1854,8 @@ def serve(config):
 def main():
     parser = argparse.ArgumentParser(description="ROS 2 Episode SQLite 录制器")
     parser.add_argument("action", choices=["serve", "start", "stop", "save", "discard", "status", "list",
-                                           "plan_create", "plans", "vlm_export", "annotate", "recheck_completion"])
+                                           "plan_create", "plans", "vlm_export", "annotate", "recheck_completion",
+                                           "complete_and_stop"])
     parser.add_argument("--config", required=True, help="JSON 配置文件")
     parser.add_argument("--mode", choices=["task", "skill"])
     parser.add_argument("--task")
@@ -1674,7 +1888,7 @@ def main():
         request["annotation"] = load_json(args.annotation) if args.annotation else None
     if args.action == "plan_create":
         request["plan"] = load_json(args.plan) if args.plan else None
-    if args.action == "annotate":
+    if args.action in ("annotate", "complete_and_stop"):
         request.update(kind=args.kind, value=args.value, source_topic=args.source_topic,
                        header_stamp_ns=args.header_stamp_ns)
     with socket.socket(socket.AF_UNIX) as connection:

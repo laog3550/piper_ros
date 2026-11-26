@@ -12,19 +12,23 @@ MODEL_ACTION_DIM = 32
 ACTION_HORIZON = 16
 
 
-def _vector(value, *, sequence=False):
+def _vector(value, *, sequence=False, gripper_space="zero-corrected", dim=7):
+    if gripper_space not in ("raw", "zero-corrected"):
+        raise ValueError("gripper_space 必须为 raw 或 zero-corrected")
     array = np.asarray(value, dtype=np.float32)
     if sequence:
-        if array.ndim != 2 or array.shape[1] != ACTION_DIM or array.shape[0] != ACTION_HORIZON:
-            raise ValueError(f"Piper action 必须为 {ACTION_HORIZON}×7 的绝对目标")
-    elif array.shape != (STATE_DIM,):
-        raise ValueError("Piper state 必须为 joint1..joint6 rad + gripper m 的 7 维向量")
-    if not np.isfinite(array).all() or np.any(array[..., 6] < 0):
-        raise ValueError("Piper 位置含非有限数或负夹爪开口")
+        if array.ndim != 2 or array.shape[1] != dim or array.shape[0] != ACTION_HORIZON:
+            raise ValueError(f"Piper action 必须为 {ACTION_HORIZON}×{dim} 的绝对目标")
+    elif array.shape != (dim,):
+        raise ValueError(f"Piper state 必须为 {dim} 维，每臂 joint1..joint6 rad + gripper m")
+    if not np.isfinite(array).all():
+        raise ValueError("Piper 位置含非有限数")
+    if gripper_space == "zero-corrected" and np.any(array[..., 6::7] < 0):
+        raise ValueError("旧版零点校正空间中的夹爪开口为负")
     return array
 
 
-def _image(value):
+def _image(value, *, truncate=False):
     array = np.asarray(value)
     if array.shape == (3, 480, 640):
         array = np.transpose(array, (1, 2, 0))
@@ -33,7 +37,7 @@ def _image(value):
     if np.issubdtype(array.dtype, np.floating):
         if not np.isfinite(array).all() or array.min() < 0 or array.max() > 1:
             raise ValueError("浮点图像必须在 [0,1] 内")
-        array = np.rint(array * 255).astype(np.uint8)
+        array = ((array * 255) if truncate else np.rint(array * 255)).astype(np.uint8)
     elif array.dtype != np.uint8:
         raise ValueError("图像 dtype 必须是 uint8 或 [0,1] 浮点数")
     return array
@@ -42,10 +46,14 @@ def _image(value):
 class PiperInputs:
     """LeRobot 观测或同名推理输入到 openpi 模型输入，保留绝对位置语义。"""
 
-    def __init__(self, arm="left"):
-        if arm not in ("left", "right"):
-            raise ValueError("仅支持单臂 left/right")
+    def __init__(self, arm="left", *, gripper_space="zero-corrected"):
+        if arm not in ("left", "right", "bimanual"):
+            raise ValueError("arm 必须为 left/right/bimanual")
+        if gripper_space not in ("raw", "zero-corrected"):
+            raise ValueError("gripper_space 必须为 raw 或 zero-corrected")
+        self.dim = 14 if arm == "bimanual" else 7
         self.arm = arm
+        self.gripper_space = gripper_space
 
     def __call__(self, data):
         if set(data) - {"images", "state", "actions", "prompt"}:
@@ -53,36 +61,52 @@ class PiperInputs:
         if not {"images", "state", "prompt"} <= set(data):
             raise ValueError("Piper 输入缺图像、状态或任务文本")
         images = data["images"]
-        if set(images) != {"top_rgb", "wrist_rgb"}:
-            raise ValueError("单臂 Piper 需要 top_rgb 和 wrist_rgb")
-        top, wrist = _image(images["top_rgb"]), _image(images["wrist_rgb"])
+        if self.arm == "bimanual":
+            if set(images) != {"top_rgb", "left_wrist_rgb", "right_wrist_rgb"}:
+                raise ValueError("双臂 Piper 需要 top_rgb、left_wrist_rgb 和 right_wrist_rgb")
+            top = _image(images["top_rgb"], truncate=True)
+            left_image = _image(images["left_wrist_rgb"], truncate=True)
+            right_image = _image(images["right_wrist_rgb"], truncate=True)
+        else:
+            if set(images) != {"top_rgb", "wrist_rgb"}:
+                raise ValueError("单臂 Piper 需要 top_rgb 和 wrist_rgb")
+            top, wrist = _image(images["top_rgb"]), _image(images["wrist_rgb"])
+            left_image = wrist if self.arm == "left" else np.zeros_like(top)
+            right_image = wrist if self.arm == "right" else np.zeros_like(top)
         prompt = data["prompt"]
         if isinstance(prompt, bytes):
             prompt = prompt.decode("utf-8")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("任务文本必须非空")
-        left = self.arm == "left"
+        left = self.arm in ("left", "bimanual")
+        right = self.arm in ("right", "bimanual")
         result = {
-            "state": _vector(data["state"]),
-            "image": {"base_0_rgb": top, "left_wrist_0_rgb": wrist if left else np.zeros_like(top),
-                      "right_wrist_0_rgb": np.zeros_like(top) if left else wrist},
+            "state": _vector(data["state"], gripper_space=self.gripper_space, dim=self.dim),
+            "image": {"base_0_rgb": top, "left_wrist_0_rgb": left_image,
+                      "right_wrist_0_rgb": right_image},
             "image_mask": {"base_0_rgb": np.True_, "left_wrist_0_rgb": np.bool_(left),
-                           "right_wrist_0_rgb": np.bool_(not left)},
+                           "right_wrist_0_rgb": np.bool_(right)},
             "prompt": prompt,
         }
         if "actions" in data:
-            result["actions"] = _vector(data["actions"], sequence=True)
+            result["actions"] = _vector(data["actions"], sequence=True, gripper_space=self.gripper_space, dim=self.dim)
         return result
 
 
 class PiperOutputs:
-    """只从 Piper 已微调模型的 32 维内部动作提取 7 维绝对目标。"""
+    """从 32 维内部动作提取单臂 7 维或左后右排列的双臂 14 维绝对目标。"""
+
+    def __init__(self, arm="left", *, gripper_space="zero-corrected"):
+        contract = PiperInputs(arm, gripper_space=gripper_space)
+        self.dim = contract.dim
+        self.gripper_space = gripper_space
 
     def __call__(self, data):
         actions = np.asarray(data["actions"], dtype=np.float32)
         if actions.shape != (ACTION_HORIZON, MODEL_ACTION_DIM) or not np.isfinite(actions).all():
             raise ValueError("模型动作必须为有限的 16×32")
-        return {"actions": _vector(actions[:, :ACTION_DIM], sequence=True)}
+        return {"actions": _vector(actions[:, :self.dim], sequence=True,
+                                   gripper_space=self.gripper_space, dim=self.dim)}
 
 
 def self_test():
@@ -96,7 +120,9 @@ def self_test():
                                   "state": state, "prompt": "放下香蕉"})
     assert right["image_mask"]["right_wrist_0_rgb"] and not right["image_mask"]["left_wrist_0_rgb"]
     assert PiperOutputs()({"actions": np.zeros((16, 32))})["actions"].shape == (16, 7)
-    for invalid in (np.full(7, np.nan), np.zeros(6), np.array([0] * 6 + [-0.1])):
+    np.testing.assert_array_equal(_vector([0] * 6 + [-0.0018], gripper_space="raw"),
+                                  np.array([0] * 6 + [-0.0018], dtype=np.float32))
+    for invalid in (np.full(7, np.nan), np.zeros(6)):
         try:
             _vector(invalid)
         except ValueError:

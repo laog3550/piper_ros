@@ -27,7 +27,9 @@ def test_clean_terminal_reaches_argument_validation():
     assert '用法' in result.stderr and 'unbound variable' not in result.stderr
 
 
-def test_recorder_launcher_serves_status_and_stops_cleanly(tmp_path):
+@pytest.mark.parametrize('profile_variable', [None, 'FASTRTPS_DEFAULT_PROFILES_FILE',
+                                            'FASTDDS_DEFAULT_PROFILES_FILE'])
+def test_recorder_launcher_serves_status_and_stops_cleanly(tmp_path, profile_variable):
     if not Path('/opt/ros/humble/setup.bash').exists():
         pytest.skip('需要本机 ROS Humble')
     config = tmp_path / 'config.json'
@@ -36,6 +38,13 @@ def test_recorder_launcher_serves_status_and_stops_cleanly(tmp_path):
                                  'topics': ['/acceptance/unused'], 'min_free_gb': 0}))
     env = clean_environment()
     env['ROS_DOMAIN_ID'] = '232'
+    for key in ('FASTRTPS_DEFAULT_PROFILES_FILE', 'FASTDDS_DEFAULT_PROFILES_FILE'):
+        env.pop(key, None)
+    profile = ROOT / 'config/collection_fastdds.xml'
+    if profile_variable:
+        profile = tmp_path / 'custom_fastdds.xml'
+        profile.write_bytes((ROOT / 'config/collection_fastdds.xml').read_bytes())
+        env[profile_variable] = str(profile)
     with (tmp_path / 'service.log').open('w+') as log:
         process = subprocess.Popen(['bash', str(SCRIPT), 'recorder', str(config)],
                                    env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -55,6 +64,13 @@ def test_recorder_launcher_serves_status_and_stops_cleanly(tmp_path):
                             chunks.append(chunk)
                         response = json.loads(b''.join(chunks))
                     assert response['ok'] and response['result']['state'] == 'idle'
+                    actual = dict(item.split('=', 1) for item in
+                                  Path(f'/proc/{process.pid}/environ').read_text().strip('\0').split('\0'))
+                    if profile_variable:
+                        assert actual[profile_variable] == str(profile)
+                    else:
+                        assert actual['FASTRTPS_DEFAULT_PROFILES_FILE'] == str(profile)
+                        assert actual['FASTDDS_DEFAULT_PROFILES_FILE'] == str(profile)
                     break
                 except (OSError, json.JSONDecodeError):
                     time.sleep(.1)

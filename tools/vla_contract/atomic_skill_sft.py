@@ -137,7 +137,11 @@ def check_source(row, annotation, mode, skill):
             f"{row.get('episode_id')}: 原始 Episode 摘要不匹配")
     meta = read_json(source / "episode.json")
     task = meta.get("task_metadata", {})
-    task_text = meta.get("task")
+    require(isinstance(task, dict), f"{row['episode_id']}: task_metadata 必须为对象")
+    task_text = task.get("language_instruction")
+    require(isinstance(task_text, str) and bool(task_text.strip())
+            and task_text.strip() == row.get("task_text"),
+            f"{row['episode_id']}: task_metadata.language_instruction 缺失或与转换清单不一致")
     initial = task.get("initial_conditions")
     group_id = initial.get("perturbation_id") if isinstance(initial, dict) else None
     expected_provenance = ("teleoperation_follower_next_state"
@@ -146,8 +150,7 @@ def check_source(row, annotation, mode, skill):
     require(meta.get("schema_version") == 2 and meta.get("mode") == "skill"
             and meta.get("state") == "saved" and meta.get("episode_id") == row["episode_id"]
             and meta.get("skill") == skill and meta.get("outcome") == "success"
-            and isinstance(task_text, str) and bool(task_text.strip())
-            and task_text.strip() == row.get("task_text") and row.get("skill_id") == skill
+            and row.get("skill_id") == skill
             and isinstance(group_id, str) and bool(group_id.strip())
             and group_id.strip() == row.get("group_id")
             and task.get("arm_mode") == mode and task.get("time_domain") == "unix_ns"

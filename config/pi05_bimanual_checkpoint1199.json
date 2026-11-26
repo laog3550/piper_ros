@@ -1,0 +1,7 @@
+{
+  "openpi_root": "/home/mips/piper_tjp/data/toolchains/openpi-215abfb217db",
+  "checkpoint": "/home/mips/pi05_datas/training_runs/banana_complete_continue_20261123_v2/checkpoints/pi05_piper_complete_continue_v2/banana_20261123/1199",
+  "record_path": "/home/mips/pi05_datas/training_runs/banana_complete_continue_20261123_v2/training_record.json",
+  "evaluation_dir": "/home/mips/pi05_datas/evaluations/pi05_bimanual_checkpoint1199_20261124_v1",
+  "seed": 0
+}

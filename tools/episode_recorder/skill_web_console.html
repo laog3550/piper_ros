@@ -47,7 +47,7 @@ th,td { padding:9px; border-bottom:1px solid #334354; text-align:left; }
 <section><h2>三路相机</h2><p class="muted">画面由独立的 ROS 相机节点提供；无发布者时请先启动三路相机。三路 RGB 预览未就绪时，开始录制请求会被拒绝，避免结束后才发现关键图像缺失。</p><div id="cameras" class="grid"></div></section>
 <section><h2>机械臂实时关节角度</h2><p class="muted">主从臂由同侧 CAN 总线和固件直连遥操作；ROS 不参与运动控制。采集需另外运行只读旁路 <code>piper_direct_can</code> 与 <code>piper_arm_vector</code>，本页读取左右从臂实测反馈，单位 rad。开始录制时自动保存当前六个关节角度与原始时间戳；没有有效反馈时开始请求会被拒绝。</p><div id="joints" class="row"></div></section>
 <section><h2>采集数据的训练用途</h2><div class="tablewrap"><table><thead><tr><th>目标</th><th>本界面记录的数据</th><th>进入训练前还需要</th></tr></thead><tbody>
-<tr><td>π0.5（Pi）动作策略</td><td>单臂香蕉入盒，以及双臂翻盖、扣盖的主臂目标、从臂反馈、顶部与对应腕部 RGB、任务文字、技能边界和人工结果。原始数据保存在 Episode 的 rosbag2 中。</td><td>有效夹爪映射与标定、Unix Header 时间对齐、成功片段审计、按扰动组切分、LeRobot 导出及独立训练核验。当前 OpenPI 单臂入口仅面向香蕉入盒；双臂技能须走独立双臂训练门禁。</td></tr>
+<tr><td>ACT 与 π0.5（Pi）动作策略</td><td>完整任务共用双臂 14 维状态和动作、三路 RGB 与固定指令，保存为原有 Episode rosbag2 格式。</td><td>完整任务使用 complete_task 独立验收与导出，按场景组划分；原子技能保留原门禁。ACT 按双臂配置使用，π0.5 后续适配 14 维模型输入输出，无需重采。</td></tr>
 <tr><td>Qwen 规划与结果判断</td><td>任务文字、技能顺序、结果与异常标注可作人工复核线索。</td><td>本界面不生成 Qwen 规划监督样本；须在 VLM 采集界面记录计划与技能上下文，提取并核验 RGB 帧及目标、状态变化，才可进入 Qwen 候选池。</td></tr>
 <tr><td>质量审计</td><td>深度图、相机信息、原始 CAN、恢复片段等按录制配置保存。</td><td>这些数据用于核对同步、标定和失败原因，不会因录制成功就自动成为任一模型的训练样本。</td></tr>
 </tbody></table></div></section>
@@ -63,7 +63,7 @@ th,td { padding:9px; border-bottom:1px solid #334354; text-align:left; }
 <div class="row"><div><label for="duration_sec">本条时长上限（完整任务/原子技能，秒）</label><input id="duration_sec" type="number" min="1" max="86400" step="1" value="60"></div><div><label for="save_dir">Episode 保存目录</label><input id="save_dir" type="text" placeholder="绝对路径；每条可修改"></div></div>
 <p class="muted">到时自动停止，之后仍需选择结果并保存；保存时在所填目录下自动创建 Episode 子目录。</p>
 <div id="contract_fields" hidden>
-<h2>技能采集契约</h2>
+<h2>采集契约</h2>
 <div class="row"><div><label for="arm_mode">执行臂</label><select id="arm_mode"><option value="">请选择</option><option value="LEFT">LEFT</option><option value="RIGHT">RIGHT</option><option value="BIMANUAL">BIMANUAL</option></select></div><div><label for="calibration_version">相机内参快照版本</label><input id="calibration_version" maxlength="120" placeholder="自动读取当前采集快照"></div><div><label for="data_convention_version">数据约定版本</label><input id="data_convention_version" maxlength="120" placeholder="自动读取原始数据约定"></div></div>
 <p id="contract_status" class="notice">训练未就绪：正在检查主从遥操作映射。</p>
 <p class="muted">预填版本只记录 CameraInfo 内参和原始数据顺序、单位；训练所需相机身份、安装状态、内参及示教映射仍须独立验收。训练统计在审计后计算，部署几何外参另行验收；原始采集始终保持训练待审。</p>
@@ -72,14 +72,14 @@ th,td { padding:9px; border-bottom:1px solid #334354; text-align:left; }
 <p class="muted">机械臂初始关节角度会自动读取并写入 Episode。单技能采集需填写扰动编号，以便按场景划分训练与测试。</p>
 <label for="initial_perturbation_id">扰动编号</label><input id="initial_perturbation_id" maxlength="120" placeholder="例如：scene_003">
 </div>
-<div class="row"><button id="start">开始录制</button><button id="stop" class="secondary">停止录制</button></div>
+<div class="row"><button id="start">开始录制</button><button id="stop" class="secondary">停止录制</button><button id="finish_task">完成并停止</button></div>
 <div id="annotation_panel">
 <h2>技能与复核标注</h2>
 <p id="active_skill" class="muted">当前技能：无</p>
 <p id="next_skill" class="muted"></p>
 <label for="annotation_source">关联画面</label><select id="annotation_source"><option value="">只记录事件时间</option><option value="0">左腕彩色</option><option value="1">右腕彩色</option><option value="2" selected>顶部彩色</option></select>
-<label for="review_offset">原子技能完成时刻（录制开始后秒）</label><input id="review_offset" type="number" min="0" step="0.1" placeholder="停止录制后填写，例如 12.5">
-<p class="muted">完整任务点击“标记当前技能成功”即用当前相机帧标记完成；时长到期自动停止。原子技能到期自动使用录制末帧，提前停止时可填写时刻并补标。</p>
+<label for="review_offset">完成时刻（录制开始后秒）</label><input id="review_offset" type="number" min="0" step="0.1" placeholder="停止录制后填写，例如 12.5">
+<p class="muted">完整任务完成全部步骤（包括回位）后可点“完成并停止”，完成标记统一绑定顶部 RGB 的真实时间戳；stale_tail 自动停止后选择成功并保存，程序以合格的顶部末帧记录完成，无需手动补标。到时停止不默认成功。原子技能的完成候选仍须人工确认。</p>
 <div class="row"><button id="mark_skill_start" class="secondary" hidden>开始下一技能</button><button id="mark_completion">提前停止后补标完成帧</button><button id="mark_success" class="secondary">标记当前技能成功</button><button id="mark_failure" class="danger">标记本条失败</button></div>
 <label for="trigger_reason">异常或恢复原因（可提前填写；留空可一键记录）</label><input id="trigger_reason" maxlength="190" placeholder="例如：夹爪打滑；重新抓取后恢复">
 <div class="row"><button id="mark_exception" class="danger">记录异常触发</button><button id="mark_recovery" class="secondary">记录恢复触发</button></div>
@@ -118,7 +118,7 @@ let teleoperationReady = {}, provisionalVersions = {};
 let textContext = null;
 const textCache = {};
 const textDefaults = {
-  task:['香蕉入盒与盒盖操作','先用单臂抓起香蕉并放入盒中，再双臂翻过盒盖并扣上盒盖'],
+  task:['香蕉入盒与盒盖操作','先用单臂抓起香蕉并放入盒中，再双臂翻过盒盖并扣上盒盖，最后双臂回位'],
   pick_and_place_banana_in_box:['香蕉入盒','用{arm}臂抓起香蕉并放入盒中'],
   flip_box_lid_bimanual:['翻转盒盖','用双臂将盒子的盖子翻过来'],
   latch_box_lid_bimanual:['扣上盒盖','用双臂扣上盒子的盖子']
@@ -138,8 +138,9 @@ function updateTaskText() {
 }
 function notice(text, error=false) { $('notice').textContent=text; $('notice').className=error?'notice error':'notice'; }
 function updateContract() {
-  const skillMode=$('mode').value==='skill', bimanual=['flip_box_lid_bimanual','latch_box_lid_bimanual'].includes($('skill').value);
-  $('skill_field').hidden=!skillMode; $('contract_fields').hidden=!skillMode;
+  const skillMode=$('mode').value==='skill', bimanual=!skillMode || ['flip_box_lid_bimanual','latch_box_lid_bimanual'].includes($('skill').value);
+  $('skill_field').hidden=!skillMode; $('contract_fields').hidden=false;
+  $('arm_mode').disabled=!skillMode;
   $('arm_mode').querySelector('option[value="BIMANUAL"]').disabled=!bimanual;
   for(const arm of ['LEFT','RIGHT']) $('arm_mode').querySelector(`option[value="${arm}"]`).disabled=bimanual;
   if(bimanual) $('arm_mode').value='BIMANUAL';
@@ -172,17 +173,19 @@ function showSensors(data) {
 }
 function updateButtons() {
   $('start').disabled=busy || state!=='idle'; $('stop').disabled=busy || state!=='recording';
+  $('finish_task').disabled=busy || state!=='recording' || currentMeta.mode!=='task';
   $('save').disabled=busy || state!=='stopped' || !$('outcome').value;
   $('discard').disabled=busy || !['stopped','failed','interrupted','recording','starting'].includes(state);
   const recording=state==='recording', active=currentMeta.active_skill || (currentMeta.mode==='skill' ? currentMeta.skill : null);
   const completed=(currentMeta.annotations || []).filter(item=>item.kind==='skill_complete').length;
   $('mark_skill_start').disabled=busy || !recording || currentMeta.mode!=='task' || !!active || completed>=skillOrder.length;
-  $('mark_completion').disabled=busy || currentMeta.mode!=='skill' || state!=='stopped' || completed>0;
+  const kind=currentMeta.mode==='task' ? 'task_complete' : 'skill_complete';
+  $('mark_completion').disabled=busy || state!=='stopped' || (currentMeta.annotations || []).some(a=>a.kind===kind);
   const hasOutcome=(currentMeta.annotations || []).some(item=>item.kind==='outcome');
   const skillReview=state==='stopped' && currentMeta.mode==='skill';
   $('mark_success').disabled=busy || !((recording && currentMeta.mode==='task' && active) || skillReview);
   $('mark_failure').disabled=busy || !((recording && currentMeta.mode==='task' && !hasOutcome) || skillReview);
-  $('review_offset').disabled=busy || state!=='stopped' || currentMeta.mode!=='skill';
+  $('review_offset').disabled=busy || state!=='stopped';
   for(const id of ['mark_exception','mark_recovery']) $(id).disabled=busy || !recording;
 }
 function showAnnotations(meta) {
@@ -220,8 +223,8 @@ async function refresh() {
     if(state==='recording' || state==='stopped') {
       const outcomes=(meta.annotations || []).filter(item=>item.kind==='outcome');
       if(outcomes.length && !$('outcome').value) $('outcome').value=outcomes.at(-1).value;
-      if(meta.mode==='task' && !$('outcome').value && !outcomes.some(item=>item.value==='failure')
-          && (meta.annotations || []).filter(item=>item.kind==='skill_complete' && item.skill_result==='success').length===skillOrder.length) $('outcome').value='success';
+      if(meta.mode==='task' && meta.stop_reason!=='duration_limit' && !$('outcome').value && !outcomes.some(item=>item.value==='failure')
+          && (meta.annotations || []).some(item=>item.kind==='task_complete')) $('outcome').value='success';
     }
     updateButtons();
   } catch(error) { state='unknown'; currentMeta={}; $('state').textContent='录制服务未连接'; $('state').className='badge'; $('current').textContent=error.message; $('quality_warning').textContent=''; updateButtons(); }
@@ -254,12 +257,17 @@ $('mode').onchange=updateContract; $('skill').onchange=updateContract; $('arm_mo
 $('start').onclick=()=>{
   const payload={mode:$('mode').value,task:$('task').value,language_instruction:$('instruction').value,duration_sec:Number($('duration_sec').value)};
   payload.perturbation_id=$('initial_perturbation_id').value;
+  payload.calibration_version=$('calibration_version').value;
+  payload.data_convention_version=$('data_convention_version').value;
   if(payload.mode==='skill') { payload.skill=$('skill').value;
     payload.arm_mode=$('arm_mode').value; payload.calibration_version=$('calibration_version').value;
     payload.data_convention_version=$('data_convention_version').value; }
   action('start',payload);
 };
 $('stop').onclick=()=>action('stop');
+$('finish_task').onclick=()=>{
+  action('complete_and_stop',{camera_index:2});
+};
 $('save').onclick=()=>action('save',{outcome:$('outcome').value,save_dir:$('save_dir').value.trim()});
 $('discard').onclick=()=>{ if(confirm('确定丢弃当前 Episode？录制数据将被删除。')) action('discard'); };
 async function annotate(kind,value,skillResult=null) {
@@ -268,7 +276,7 @@ async function annotate(kind,value,skillResult=null) {
     const chosen=$('annotation_source').value;
     const payload={kind,value,camera_index:chosen==='' ? null : Number(chosen)};
     if(skillResult) payload.skill_result=skillResult;
-    if(kind==='skill_complete' && currentMeta.mode==='skill') {
+    if(['skill_complete','task_complete'].includes(kind) && state==='stopped') {
       if(chosen==='' || $('review_offset').value==='') throw Error('请选择相机并填写录制开始后的完成时刻');
       payload.review_offset_sec=Number($('review_offset').value);
     }
@@ -284,7 +292,8 @@ $('mark_skill_start').onclick=()=>{
   const completed=(currentMeta.annotations || []).filter(item=>item.kind==='skill_complete').length;
   if(completed<skillOrder.length) annotate('skill_start',skillOrder[completed]);
 };
-$('mark_completion').onclick=()=>annotate('skill_complete',currentMeta.active_skill || currentMeta.skill);
+$('mark_completion').onclick=()=>annotate(currentMeta.mode==='task' ? 'task_complete' : 'skill_complete',
+  currentMeta.mode==='task' ? 'success' : currentMeta.active_skill || currentMeta.skill);
 $('mark_success').onclick=()=>{
   if(state==='stopped' && currentMeta.mode==='skill') { $('outcome').value='success'; notice('已选择本条原子技能成功；检查完成帧后保存 Episode'); updateButtons(); }
   else annotate('skill_complete',currentMeta.active_skill,'success');

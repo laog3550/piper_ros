@@ -1,0 +1,42 @@
+{
+  "schema_version": "piper_pi05_lora_preset/1",
+  "name": "pi05_piper_lora_rtx5880_48g",
+  "description": "RTX 5880 Ada 48 GB 单卡 Piper 左臂小样本 LoRA 配置；显存占用须在首次训练时实测。",
+  "framework": "jax",
+  "base_checkpoint": "/home/mips/.codex/worktrees/f8fc/piper_ros/.offline/checkpoint/pi05_droid",
+  "checkpoint_variant": "pi05_droid",
+  "model": {
+    "pi05": true,
+    "dtype": "bfloat16",
+    "paligemma_variant": "gemma_2b_lora",
+    "action_expert_variant": "gemma_300m_lora",
+    "action_dim": 32,
+    "action_horizon": 16,
+    "max_token_len": 200
+  },
+  "freeze_filter": "model.get_freeze_filter()",
+  "freeze_note": "冻结 PaliGemma/llm 中不含 lora 的基础参数；LoRA、视觉编码器及外部投影/时间层沿用官方可训练设置。True 表示冻结。",
+  "batch_size": 32,
+  "num_train_steps": 2000,
+  "ema_decay": null,
+  "fsdp_devices": 1,
+  "num_workers": 0,
+  "lr_schedule": {
+    "warmup_steps": 100,
+    "peak_lr": 5e-05,
+    "decay_steps": 2000,
+    "decay_lr": 5e-06
+  },
+  "save_interval": 200,
+  "log_interval": 20,
+  "keep_period": 1000,
+  "runtime_environment": {
+    "XLA_PYTHON_CLIENT_MEM_FRACTION": "0.85"
+  },
+  "dataset": "/home/mips/pi05_datas/lerobot/banana_left_pi05_raw_20261113_v1",
+  "normalization": {
+    "path": "/home/mips/pi05_datas/normalization/piper_banana_left_raw_20261113_v1/assets/pi05_piper_absolute_7/local/piper_train/norm_stats.json",
+    "sha256": "ae198d38d173244348af6e541135a2027164d8b8aedd1d15ebf3513d738f271a"
+  },
+  "gripper_space": "raw"
+}

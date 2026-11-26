@@ -84,8 +84,8 @@ def evidence_file(reference, label):
     return path
 
 
-def normalization_stats(path):
-    """Require actual finite seven-dimensional OpenPI statistics, not a raw schema file."""
+def normalization_stats(path, *, dim=7):
+    """Require actual finite fixed-dimensional OpenPI statistics, not a raw schema file."""
     document = json.loads(path.read_text(encoding="utf-8"))
     stats = document.get("norm_stats") if isinstance(document, dict) else None
     if not isinstance(stats, dict) or set(stats) != {"state", "actions"}:
@@ -96,8 +96,8 @@ def normalization_stats(path):
             raise ValueError(f"{key} 归一化统计缺少 mean/std/q01/q99")
         for field, values in row.items():
             array = np.asarray(values)
-            if array.shape != (7,) or array.dtype.kind not in "fi" or not np.isfinite(array).all():
-                raise ValueError(f"{key}.{field} 必须为 7 维有限数统计")
+            if array.shape != (dim,) or array.dtype.kind not in "fi" or not np.isfinite(array).all():
+                raise ValueError(f"{key}.{field} 必须为 {dim} 维有限数统计")
         if np.any(np.asarray(row["std"]) < 0) or np.any(np.asarray(row["q01"]) > row["q99"]):
             raise ValueError(f"{key} 归一化统计范围无效")
     return stats
@@ -126,6 +126,8 @@ def check_normalization(proof, source_evidence):
             "data_convention_version", "conversion_manifest_sha256", "source_audit_sha256",
             "train_dataset_sha256", "train_episodes")},
     }
+    if "gripper_space" in source_evidence:
+        expected["gripper_space"] = source_evidence["gripper_space"]
     if not isinstance(record, dict) or any(record.get(key) != value for key, value in expected.items()):
         raise ValueError("归一化统计未绑定当前已审计的 train 划分、来源或资产 SHA-256")
     return {"normalization_version": version,
@@ -143,6 +145,8 @@ def write_normalization_provenance(asset, evidence, version, output):
               **{key: evidence[key] for key in (
                   "data_convention_version", "conversion_manifest_sha256", "source_audit_sha256",
                   "train_dataset_sha256", "train_episodes")}}
+    if "gripper_space" in evidence:
+        record["gripper_space"] = evidence["gripper_space"]
     output.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"status": "normalization_computed_pending_independent_review",
             "normalization_version": version,
@@ -155,7 +159,7 @@ def run_openpi_script(root, script, config):
     spec = spec_from_file_location(f"piper_{Path(script).stem}", root / "scripts" / script)
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.main(CONFIG_NAME if script == "compute_norm_stats.py" else config)
+    module.main(config.name if script == "compute_norm_stats.py" else config)
 
 
 def bind_checkpoint_normalization(checkpoint, evidence):
@@ -209,19 +213,25 @@ def install_lerobot_v3_compat(site_packages):
     import lerobot.datasets.lerobot_dataset as dataset_v3
     if not Path(dataset_v3.__file__).resolve().is_relative_to(site_packages):
         raise ValueError("LeRobot v3 模块未从指定环境加载")
+    from piper_lerobot_v3 import PiperLeRobotDataset
+    reader = types.ModuleType("lerobot.common.datasets.lerobot_dataset")
+    reader.__dict__.update({key: value for key, value in vars(dataset_v3).items()
+                            if not key.startswith("__")})
+    reader.LeRobotDataset = PiperLeRobotDataset
     common = types.ModuleType("lerobot.common")
     common.__path__ = []
     datasets = types.ModuleType("lerobot.common.datasets")
     datasets.__path__ = []
     common.datasets = datasets
-    datasets.lerobot_dataset = dataset_v3
+    datasets.lerobot_dataset = reader
     lerobot.common = common
     sys.modules["lerobot.common"] = common
     sys.modules["lerobot.common.datasets"] = datasets
-    sys.modules["lerobot.common.datasets.lerobot_dataset"] = dataset_v3
+    sys.modules["lerobot.common.datasets.lerobot_dataset"] = reader
 
 
-def verify_openpi_v3_reader(dataset, base_checkpoint, arm_mode):
+def verify_openpi_v3_reader(dataset, base_checkpoint, arm_mode, *, finetune_mode="full",
+                            gripper_space="zero-corrected"):
     """Read one real v3 batch through the fixed OpenPI training transforms."""
     info_path = dataset / "train" / "meta" / "info.json"
     if json.loads(info_path.read_text(encoding="utf-8")).get("codebase_version") != "v3.0":
@@ -238,7 +248,8 @@ def verify_openpi_v3_reader(dataset, base_checkpoint, arm_mode):
         os.environ["HF_LEROBOT_HOME"] = str(home)
         dataset_v3.HF_LEROBOT_HOME = home
         try:
-            config = build_config("local/piper_train", base_checkpoint, Path(temporary), 1, 1, arm_mode)
+            config = build_config("local/piper_train", base_checkpoint, Path(temporary), 1, 1, arm_mode,
+                                  finetune_mode=finetune_mode, gripper_space=gripper_space)
             config = dataclasses.replace(config, num_workers=0)
             loader = data_loader.create_data_loader(
                 config, num_batches=1, skip_norm_stats=True, framework="pytorch")
@@ -272,6 +283,15 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     proof = json.loads(evidence.read_text(encoding="utf-8"))
     audit = json.loads(audit_report.read_text(encoding="utf-8"))
+    gripper_space = manifest.get("gripper_space", "zero-corrected")
+    if gripper_space not in ("raw", "zero-corrected"):
+        raise ValueError("转换清单的 gripper_space 无效")
+    if "gripper_space" in manifest:
+        if proof.get("gripper_space") != gripper_space:
+            raise ValueError("训练核验证据与数据的夹爪数值空间不匹配")
+        if gripper_space == "raw" and (manifest.get("gripper_calibration_applied") is not False
+                                      or manifest.get("gripper_values_clipped") is not False):
+            raise ValueError("原始夹爪数据不得应用零点校正或数值裁剪")
     action_source = manifest.get("action_source", "master_target")
     if action_source not in ("master_target", "follower_next_state"):
         raise ValueError("转换清单的 action_source 无效")
@@ -345,12 +365,13 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
             raise ValueError("Episode 来源文件摘要不匹配")
         meta = json.loads((source / "episode.json").read_text(encoding="utf-8"))
         fields = meta.get("task_metadata")
+        instruction = fields.get("language_instruction") if isinstance(fields, dict) else None
+        if not isinstance(instruction, str) or not instruction.strip() or instruction.strip() != task_text:
+            raise ValueError("Episode 的 task_metadata.language_instruction 缺失或与转换清单不一致")
         initial = fields.get("initial_conditions") if isinstance(fields, dict) else None
         if (meta.get("schema_version") != 2 or meta.get("mode") != "skill"
                 or meta.get("state") != "saved" or meta.get("episode_id") != source_id
                 or meta.get("outcome") != "success" or meta.get("skill") != skill
-                or not isinstance(meta.get("task"), str)
-                or meta["task"].strip() != task_text
                 or not isinstance(fields, dict)
                 or fields.get("arm_mode") != manifest["arm_mode"]
                 or fields.get("time_domain") != "unix_ns"
@@ -394,23 +415,35 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
                  "source_episode_id": row.get("source_episode_id", row["episode_id"]),
                  "source_sha256": row["source_sha256"], "frames": row["frames"], "group_id": row["group_id"]}
                 for row in episodes if row["split"] == "train"], key=lambda row: row["episode_id"])}
+    if "gripper_space" in manifest:
+        source_evidence["gripper_space"] = gripper_space
     if require_normalization:
         source_evidence.update(check_normalization(proof, source_evidence))
     return source_evidence
 
 
-def build_config(repo_id, base_checkpoint, work_dir, steps, batch_size, arm_mode):
-    """openpi 官方 API：独立图像槽、7 维绝对位置、Piper 专属归一化。"""
+def build_config(repo_id, base_checkpoint, work_dir, steps, batch_size, arm_mode, *, finetune_mode="full",
+                 gripper_space="zero-corrected", asset_id=ASSET_ID, assets_dir=None):
+    """openpi 官方 API：独立图像槽、单臂或双臂绝对位置、Piper 专属归一化。"""
     from openpi import transforms
     from openpi.models.pi0_config import Pi0Config
     from openpi.training import config as cfg
     from openpi.training import weight_loaders
 
-    if arm_mode not in ("LEFT", "RIGHT"):
-        raise ValueError("仅支持单臂 Piper")
+    if arm_mode not in ("LEFT", "RIGHT", "BIMANUAL"):
+        raise ValueError("arm_mode 必须为 LEFT/RIGHT/BIMANUAL")
+    if finetune_mode not in ("full", "lora"):
+        raise ValueError("finetune_mode 仅支持 full/lora")
+    if gripper_space not in ("raw", "zero-corrected"):
+        raise ValueError("gripper_space 必须为 raw 或 zero-corrected")
+    image_keys = {"top_rgb": "observation.images.top_rgb"}
+    if arm_mode == "BIMANUAL":
+        image_keys.update({f"{arm}_wrist_rgb": f"observation.images.{arm}_wrist_rgb"
+                           for arm in ("left", "right")})
+    else:
+        image_keys["wrist_rgb"] = f"observation.images.{arm_mode.lower()}_wrist_rgb"
     repack = transforms.Group(inputs=[transforms.RepackTransform({
-        "images": {"top_rgb": "observation.images.top_rgb",
-                   "wrist_rgb": f"observation.images.{arm_mode.lower()}_wrist_rgb"},
+        "images": image_keys,
         "state": "observation.state", "actions": "action", "prompt": "task",
     })])
 
@@ -419,26 +452,34 @@ def build_config(repo_id, base_checkpoint, work_dir, steps, batch_size, arm_mode
         def __call__(self, model_config):
             if not getattr(model_config, "pi05", False) or model_config.action_dim != 32:
                 raise ValueError("Piper 适配仅支持 π0.5 的 32 维内部动作")
-            return transforms.Group(inputs=[PiperInputs(arm_mode.lower())], outputs=[PiperOutputs()])
+            return transforms.Group(inputs=[PiperInputs(arm_mode.lower(), gripper_space=gripper_space)],
+                                    outputs=[PiperOutputs(arm_mode.lower(), gripper_space=gripper_space)])
 
     data = cfg.SimpleDataConfig(
         repo_id=repo_id,
-        assets=cfg.AssetsConfig(asset_id=ASSET_ID),
+        assets=cfg.AssetsConfig(asset_id=asset_id, assets_dir=assets_dir),
         base_config=cfg.DataConfig(action_sequence_keys=("action",), prompt_from_task=False,
                                    repack_transforms=repack),
         data_transforms=PiperTransformFactory(),
     )
     result = cfg.TrainConfig(
-        name=CONFIG_NAME, exp_name="verified_piper", model=Pi0Config(pi05=True, action_dim=32,
-                                                                       action_horizon=ACTION_HORIZON),
+        name="pi05_piper_absolute_14" if arm_mode == "BIMANUAL" else CONFIG_NAME,
+        exp_name="verified_piper",
+        model=Pi0Config(pi05=True, action_dim=32, action_horizon=ACTION_HORIZON),
         data=data, weight_loader=weight_loaders.CheckpointWeightLoader(str(base_checkpoint / "params")),
         assets_base_dir=str(work_dir / "assets"), checkpoint_base_dir=str(work_dir / "checkpoints"),
         num_train_steps=steps, batch_size=batch_size, save_interval=min(1000, steps),
         log_interval=min(50, steps), wandb_enabled=False, num_workers=0,
-        policy_metadata={"robot": "Piper", "action_space": "absolute_joint_position_7",
+        policy_metadata={"robot": "Piper", "action_space": "absolute_joint_position_14" if arm_mode == "BIMANUAL" else "absolute_joint_position_7",
+                         "arm_mode": arm_mode,
+                         "arm_order": ["left", "right"] if arm_mode == "BIMANUAL" else [arm_mode.lower()],
+                         "gripper_space": gripper_space,
                          "state": "joint1..joint6 rad; gripper m", "action": "absolute joint1..joint6 rad; gripper m"},
     )
-    cfg._CONFIGS_DICT[CONFIG_NAME] = result
+    if finetune_mode == "lora":
+        from piper_pi05_lora import apply_lora_preset
+        result = apply_lora_preset(result)
+    cfg._CONFIGS_DICT[result.name] = result
     return result
 
 
@@ -457,7 +498,9 @@ def load_validated_policy(openpi_root, checkpoint, record_path, evaluation_path)
     verify_base_checkpoint(Path(record["base_checkpoint"]))
     from openpi.policies import policy_config
     config = build_config("local/piper_train", Path(record["base_checkpoint"]),
-                          record_path.parent, record["steps"], record["batch_size"], record["arm_mode"])
+                          record_path.parent, record["steps"], record["batch_size"], record["arm_mode"],
+                          finetune_mode=record.get("finetune_mode", "full"),
+                          gripper_space=record.get("gripper_space", "zero-corrected"))
     return policy_config.create_trained_policy(config, checkpoint)
 
 
@@ -471,14 +514,26 @@ def main():
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--lerobot-v3-site-packages", type=Path,
                         help="隔离安装 lerobot==0.4.4 的 site-packages；固定 OpenPI 源码保持不变")
-    parser.add_argument("--steps", type=int, default=20000)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--finetune-mode", choices=("full", "lora"), default="full",
+                        help="lora 使用 RTX 5880 Ada 48 GB 双分支 LoRA 预设，默认 2000 步、batch=32")
+    parser.add_argument("--steps", type=int)
+    parser.add_argument("--batch-size", type=int)
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--prepare-normalization", action="store_true",
                        help="来源门禁通过后仅从 train 计算统计，输出待独立核验资产，不训练")
     stage.add_argument("--train", action="store_true", help="门禁通过后使用已独立核准的统计资产微调，不重新计算")
     parser.add_argument("--normalization-version", help="--prepare-normalization 生成的独立训练统计版本")
     args = parser.parse_args()
+    if args.finetune_mode == "lora":
+        from piper_pi05_lora import load_preset
+        preset = load_preset()
+        args.steps = preset["num_train_steps"] if args.steps is None else args.steps
+        args.batch_size = preset["batch_size"] if args.batch_size is None else args.batch_size
+        for key, value in preset["runtime_environment"].items():
+            os.environ.setdefault(key, value)
+    else:
+        args.steps = 20000 if args.steps is None else args.steps
+        args.batch_size = 8 if args.batch_size is None else args.batch_size
     if args.steps <= 0 or args.batch_size <= 0:
         parser.error("steps 和 batch-size 必须为正整数")
     if args.prepare_normalization and not args.normalization_version:
@@ -495,9 +550,12 @@ def main():
         if args.lerobot_v3_site_packages is None:
             raise ValueError("训练读取预检缺少 --lerobot-v3-site-packages")
         install_lerobot_v3_compat(args.lerobot_v3_site_packages)
-        reader = verify_openpi_v3_reader(args.dataset, args.base_checkpoint, evidence["arm_mode"])
+        reader = verify_openpi_v3_reader(args.dataset, args.base_checkpoint, evidence["arm_mode"],
+                                        finetune_mode=args.finetune_mode,
+                                        gripper_space=evidence.get("gripper_space", "zero-corrected"))
         if not args.train and not args.prepare_normalization:
             print(json.dumps({"status": "data_gate_and_v3_reader_passed", "openpi_commit": revision,
+                              "finetune_mode": args.finetune_mode,
                               "v3_reader": reader,
                               **evidence}, ensure_ascii=False, indent=2))
             return 0
@@ -512,7 +570,9 @@ def main():
         import lerobot.datasets.lerobot_dataset as dataset_v3
         dataset_v3.HF_LEROBOT_HOME = home
         cfg = build_config("local/piper_train", args.base_checkpoint, args.work_dir,
-                           args.steps, 1 if args.prepare_normalization else args.batch_size, evidence["arm_mode"])
+                           args.steps, 1 if args.prepare_normalization else args.batch_size, evidence["arm_mode"],
+                           finetune_mode=args.finetune_mode,
+                           gripper_space=evidence.get("gripper_space", "zero-corrected"))
         asset = cfg.assets_dirs / ASSET_ID / "norm_stats.json"
         if not args.prepare_normalization:
             asset.parent.mkdir(parents=True, exist_ok=True)
@@ -543,7 +603,8 @@ def main():
         hashes = checkpoint_hashes(checkpoint)
         record = {"status": "trained_unvalidated", "openpi_commit": revision,
                   "base_checkpoint": str(args.base_checkpoint.resolve()), **evidence,
-                  "config": CONFIG_NAME, "steps": args.steps, "batch_size": args.batch_size,
+                  "config": getattr(cfg, "name", CONFIG_NAME), "finetune_mode": args.finetune_mode,
+                  "steps": args.steps, "batch_size": args.batch_size,
                   "checkpoint_dir": str(checkpoint), "checkpoint_sha256": hashes,
                   **normalization_binding,
                   "training_log_sha256": digest(args.work_dir / "training.log")}

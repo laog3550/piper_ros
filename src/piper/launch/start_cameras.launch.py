@@ -39,6 +39,17 @@ def _start_cameras(context):
         raise RuntimeError(f'camera_fps 必须为整数：{fps_text}') from exc
     if fps not in (10, 15, 30, 60):
         raise RuntimeError('camera_fps 只能为 10、15、30 或 60')
+    fps_by_role = {}
+    for role in ROLES:
+        name = f'{role}_fps'
+        value = LaunchConfiguration(name, default='').perform(context).strip()
+        try:
+            rate = int(value) if value else fps
+        except ValueError as exc:
+            raise RuntimeError(f'{name} 必须为空或整数：{value}') from exc
+        if rate not in (10, 15, 30, 60):
+            raise RuntimeError(f'{name} 只能为空或 10、15、30、60')
+        fps_by_role[role] = rate
     depth_text = LaunchConfiguration('enable_depth').perform(context).strip().lower()
     if depth_text not in ('true', 'false'):
         raise RuntimeError('enable_depth 只能为 true 或 false')
@@ -83,8 +94,8 @@ def _start_cameras(context):
     if selection not in ('all',) + ROLES:
         raise RuntimeError('camera 必须为 all、left_wrist、right_wrist 或 top')
     selected = ROLES if selection == 'all' else (selection,)
-    if fps == 10 and 'top' in selected:
-        raise RuntimeError('D455 在 640x480 下没有 10 fps 档位；请用 camera_fps:=15 或只启动腕部相机')
+    if fps_by_role['top'] == 10 and 'top' in selected:
+        raise RuntimeError('D455 在 640x480 下没有 10 fps 档位；请设置 top_fps:=15/30/60 或只启动腕部相机')
     sync_profile = LaunchConfiguration('camera_sync').perform(context)
     if sync_profile not in ('standalone', 'd455_master', 'external_trigger'):
         raise RuntimeError('camera_sync 只能为 standalone、d455_master 或 external_trigger')
@@ -101,6 +112,8 @@ def _start_cameras(context):
         raise RuntimeError('orbbec_sync_io_voltage_level 必须为整数') from exc
     if sync_profile in ('d455_master', 'external_trigger') and set(selected) != set(ROLES):
         raise RuntimeError('camera_sync 的硬件同步方案需要同时启动三路相机')
+    if sync_profile != 'standalone' and len(set(fps_by_role.values())) != 1:
+        raise RuntimeError('当前硬件同步分支要求三路配置相同帧率；独立帧率仅用于 standalone')
     actions = []
     nodes = []
     if mapping.get('position_verified') is not True:
@@ -117,7 +130,7 @@ def _start_cameras(context):
             msg='external_trigger：先启动外部 15 Hz 触发源；D455 设为 inter_cam_sync_mode=2（slave），'
                 'Orbbec 设为 secondary_synced，所有 trigger_out_enabled=false。',
         ))
-    if top_fps_lock and fps == 15 and 'top' in selected and sync_profile != 'external_trigger':
+    if top_fps_lock and fps_by_role['top'] == 15 and 'top' in selected and sync_profile != 'external_trigger':
         actions.append(LogInfo(
             msg='顶部 D455 启用 15 Hz 帧同步主模式（深度传感器参与帧时钟）；'
                 '腕部仍独立运行。固定曝光下该模式可修正实际 16.59 fps。',
@@ -128,7 +141,15 @@ def _start_cameras(context):
 
     for index, role in enumerate(order):
         camera = mapping[role]
+        fps = fps_by_role[role]
         if role == 'top':
+            library_dir = LaunchConfiguration('realsense_library_dir').perform(context).strip()
+            library_env = {}
+            if library_dir:
+                library_dir = str(Path(library_dir).expanduser().resolve())
+                if not (Path(library_dir) / 'librealsense2.so.2.58').exists():
+                    raise RuntimeError('指定的 RealSense 时间修复库不存在：' + library_dir)
+                library_env['LD_LIBRARY_PATH'] = library_dir + ':' + os.environ.get('LD_LIBRARY_PATH', '')
             parameters = {
                 'camera_namespace': camera['camera_name'],
                 'camera_name': 'D455',
@@ -149,6 +170,8 @@ def _start_cameras(context):
                 'rgb_camera.enable_auto_exposure': False,
                 'rgb_camera.exposure': d455_exposure,
                 'rgb_camera.gain': d455_gain,
+                'rgb_camera.global_time_enabled': True,
+                'depth_module.global_time_enabled': True,
                 'rgb_camera.enable_auto_white_balance': False,
                 'rgb_camera.white_balance': d455_white_balance,
             }
@@ -176,6 +199,7 @@ def _start_cameras(context):
                 executable='realsense2_camera_node',
                 namespace=camera['camera_name'],
                 name='D455',
+                additional_env=library_env,
                 parameters=[parameters],
                 prefix='setsid',
                 output='screen',
@@ -198,6 +222,10 @@ def _start_cameras(context):
                 'enable_left_ir': False,
                 'enable_right_ir': False,
                 'enable_frame_sync': True,
+                'time_domain': 'global',
+                'enable_sync_host_time': False,
+                'sync_mode': 'standalone',
+                'trigger_out_enabled': False,
                 'enable_point_cloud': False,
                 'enable_color_auto_exposure': False,
                 'color_exposure': orbbec_color_exposure,
@@ -241,6 +269,7 @@ def _start_cameras(context):
 
 
 def generate_launch_description():
+    patched_library = Path.home() / '.local/librealsense-piper-wrapfix/lib'
     return LaunchDescription([
         DeclareLaunchArgument(
             'camera_map',
@@ -256,7 +285,19 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'camera_fps', default_value='15',
-            description='三路相机帧率；默认 15 fps（D455 无 10 fps 档位）；30 fps 深度+彩色会使 Orbbec 发布塌陷，需显式启用并验证负载。',
+            description='相机默认帧率，默认 15 fps；各角色可单独覆盖。提高帧率须另行验证 CAN 与图像负载。',
+        ),
+        DeclareLaunchArgument(
+            'top_fps', default_value='',
+            description='顶部独立帧率；空值沿用 camera_fps；D455 在 640x480 下无 10 fps。',
+        ),
+        DeclareLaunchArgument(
+            'left_wrist_fps', default_value='',
+            description='左腕独立帧率；空值沿用 camera_fps；不会修改训练导出的 10 Hz 网格。',
+        ),
+        DeclareLaunchArgument(
+            'right_wrist_fps', default_value='',
+            description='右腕独立帧率；空值沿用 camera_fps；不会修改训练导出的 10 Hz 网格。',
         ),
         DeclareLaunchArgument(
             'enable_depth', default_value='true',
@@ -301,6 +342,11 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'orbbec_sync_io_voltage_level', default_value='-1',
             description='d455_master 模式下 Orbbec sync IO 电平；-1 使用驱动默认，按相机手册设置。',
+        ),
+        DeclareLaunchArgument(
+            'realsense_library_dir',
+            default_value=str(patched_library) if (patched_library / 'librealsense2.so.2.58').exists() else '',
+            description='顶部驱动独立加载的 RealSense 时间修复库目录；空值使用系统库。',
         ),
         OpaqueFunction(function=_start_cameras),
     ])

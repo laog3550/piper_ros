@@ -26,7 +26,7 @@
   "expected_fps": {
     "/camera_wrist_left/color/image_raw": 15,
     "/camera_wrist_right/color/image_raw": 15,
-    "/camera_top/D455/color/image_raw": 15
+    "/camera_top/D455/color/image_raw": 30
   },
   "action_source": "follower_next_state",
   "max_camera_skew_ms": 40,
@@ -54,5 +54,7 @@
   "auto_trim_stale_tail": true,
   "stale_stop_grace_sec": 1.0,
   "startup_timeout_sec": 15,
-  "gripper_calibration_path": "config/gripper_collection_calibration.20261112.json"
+  "camera_sync_startup_sec": 5.0,
+  "gripper_calibration_path": "config/gripper_collection_calibration.20261112.json",
+  "camera_profile_path": "config/camera_source_profile.20261119_top30_v3.json"
 }

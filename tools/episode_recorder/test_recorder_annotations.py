@@ -41,13 +41,40 @@ class Publisher:
         self.messages.append(message.data)
 
 
+@pytest.mark.parametrize('rate', [True, float('nan'), float('inf'), 0, -15])
+def test_invalid_source_fps_is_rejected_before_starting_ros(tmp_path, rate):
+    module = load_recorder_module()
+    with pytest.raises(ValueError, match='expected_fps'):
+        module.Recorder({'output_dir': str(tmp_path), 'topics': ['/rgb'],
+                         'frame_topics': ['/rgb'], 'expected_fps': {'/rgb': rate}})
+
+
+def test_rgb_monitor_subscriptions_survive_startup_until_recorder_termination():
+    module = load_recorder_module()
+    instance = module.Recorder.__new__(module.Recorder)
+    removed = []
+    instance.node = SimpleNamespace(destroy_subscription=removed.append)
+    instance._startup_subscriptions = ['rgb', 'vector', 'camera_info']
+    instance._startup_rgb_subscriptions = ['rgb']
+    instance._camera_subscriptions = []
+    instance._camera_sync_monitor = object()
+    instance._clear_startup_monitor(keep_cameras=True)
+    assert removed == ['vector', 'camera_info']
+    assert instance._camera_subscriptions == ['rgb']
+    instance.process = None
+    instance.metadata = {'state': 'stopped'}
+    instance._terminate()
+    assert removed == ['vector', 'camera_info', 'rgb']
+    assert not instance._camera_subscriptions and instance._camera_sync_monitor is None
+
+
 @pytest.fixture
 def recorder():
     module = load_recorder_module()
     with TemporaryDirectory() as directory:
         instance = module.Recorder.__new__(module.Recorder)
         instance.current = Path(directory)
-        instance.frame_topics = ["/camera_top/color/image_raw"]
+        instance.frame_topics = ["/camera_top/D455/color/image_raw"]
         instance.event_publisher = Publisher()
         instance.metadata = {"schema_version": 2, "state": "recording", "mode": "task",
                              "episode_id": "test", "active_skill": None, "annotations": []}
@@ -57,7 +84,7 @@ def recorder():
 def test_task_order_and_completion_frame(recorder):
     recorder.annotate({"kind": "skill_start", "value": "pick_and_place_banana_in_box"})
     result = recorder.annotate({"kind": "skill_complete", "value": "pick_and_place_banana_in_box",
-                                "skill_result": "success", "source_topic": "/camera_top/color/image_raw",
+                                "skill_result": "success", "source_topic": "/camera_top/D455/color/image_raw",
                                 "header_stamp_ns": 123})
     assert result["active_skill"] == "flip_box_lid_bimanual"
     assert result["annotation"]["header_stamp_ns"] == 123
@@ -66,11 +93,11 @@ def test_task_order_and_completion_frame(recorder):
         recorder.annotate({"kind": "skill_start", "value": "latch_box_lid_bimanual"})
     assert len(recorder.metadata["annotations"]) == 3
     recorder.annotate({"kind": "skill_complete", "value": "flip_box_lid_bimanual",
-                       "skill_result": "success", "source_topic": "/camera_top/color/image_raw",
+                       "skill_result": "success", "source_topic": "/camera_top/D455/color/image_raw",
                        "header_stamp_ns": 124})
     assert recorder.metadata["active_skill"] == "latch_box_lid_bimanual"
     recorder.annotate({"kind": "skill_complete", "value": "latch_box_lid_bimanual",
-                       "skill_result": "success", "source_topic": "/camera_top/color/image_raw",
+                       "skill_result": "success", "source_topic": "/camera_top/D455/color/image_raw",
                        "header_stamp_ns": 125})
     assert [item["value"] for item in recorder.metadata["annotations"] if item["kind"] == "skill_start"] == [
         "pick_and_place_banana_in_box", "flip_box_lid_bimanual", "latch_box_lid_bimanual"]
@@ -98,7 +125,7 @@ def test_skill_success_needs_recorded_frame_and_verified_save(recorder):
         recorder.annotate({"kind": "skill_complete", "value": "pick_and_place_banana_in_box",
                            "skill_result": "success"})
     result = recorder.annotate({"kind": "skill_complete", "value": "pick_and_place_banana_in_box",
-                                "skill_result": "success", "source_topic": "/camera_top/color/image_raw",
+                                "skill_result": "success", "source_topic": "/camera_top/D455/color/image_raw",
                                 "header_stamp_ns": 123})
     assert result["annotation"]["skill_result"] == "success"
     module = load_recorder_module()
@@ -138,14 +165,32 @@ def test_single_arm_does_not_require_inactive_arm_messages():
     module = load_recorder_module()
     topics = ["/piper_direct/left/master_target", "/piper_direct/right/master_target",
               "/piper_vector/left/slave_feedback", "/piper_vector/right/slave_feedback",
-              "/camera_top/color/image_raw"]
+              "/camera_top/D455/color/image_raw"]
     required = module.required_topics_for_episode(topics, "skill", {"arm_mode": "LEFT"})
     assert "/piper_direct/right/master_target" not in required
     assert "/piper_vector/right/slave_feedback" not in required
     assert "/piper_direct/left/master_target" in required
-    assert "/camera_top/color/image_raw" in required
+    assert "/camera_top/D455/color/image_raw" in required
     assert module.required_topics_for_episode(topics, "task", {"arm_mode": "LEFT"}) == topics
     assert module.required_topics_for_episode(topics, "skill", {"arm_mode": "BIMANUAL"}) == topics
+
+
+@pytest.mark.parametrize("mode,arm_mode", [("task", "BIMANUAL"), ("skill", "LEFT")])
+def test_follower_actions_keep_master_streams_optional(mode, arm_mode):
+    module = load_recorder_module()
+    topics = [f"/{prefix}/{arm}/{kind}" for prefix in ("piper_direct", "piper_vector")
+              for arm in ("left", "right") for kind in ("master_target", "slave_feedback")]
+    topics += ["/piper_direct/left/diagnostics", "/camera_top/D455/color/image_raw"]
+    original = list(topics)
+    required = module.required_topics_for_episode(
+        topics, mode, {"arm_mode": arm_mode, "action_source": "follower_next_state"})
+    assert not any(topic.endswith("/master_target") for topic in required)
+    assert "/piper_vector/left/slave_feedback" in required
+    assert "/piper_direct/left/slave_feedback" in required
+    assert "/piper_direct/left/diagnostics" in required
+    assert "/camera_top/D455/color/image_raw" in required
+    assert ("/piper_vector/right/slave_feedback" in required) == (mode == "task")
+    assert topics == original
 
 
 def publisher_info(name="source", gid=1):
@@ -229,7 +274,7 @@ def test_save_selection_adds_result_with_honest_timestamp():
     assert len(metadata["annotations"]) == 1
     task = {"schema_version": 2, "mode": "task", "annotations": []}
     module.add_save_outcome_annotation(task, "success", 123)
-    assert task["annotations"] == []
+    assert task["annotations"] == metadata["annotations"]
 
 
 def install_vector_deserializer(monkeypatch, deserialize):
@@ -257,7 +302,7 @@ def stale_bag(tmp_path, monkeypatch, records, camera_frames=()):
         db.executescript("CREATE TABLE topics(id INTEGER, name TEXT);"
                          "CREATE TABLE messages(id INTEGER PRIMARY KEY, topic_id INTEGER, timestamp INTEGER, data BLOB);")
         db.executemany("INSERT INTO topics VALUES (?,?)", [(1, "/piper_vector/left/master_target"),
-                                                           (2, "/camera_top/color/image_raw")])
+                                                           (2, "/camera_top/D455/color/image_raw")])
         for received_ms, header_ms, state in records:
             payload = {"header_ns": base + header_ms * 1_000_000,
                        "stale": [state == "stale"] * 4, "missing": [state == "missing"] * 4,
@@ -295,7 +340,7 @@ def test_terminal_stale_uses_original_header_before_tail(tmp_path, monkeypatch):
     assert tail["last_valid_header_ns"] == base + 200_000_000
     assert tail["stale_message_count"] == 10
     received, header = module.recorded_frame_before_header(
-        bag, "/camera_top/color/image_raw", tail["last_valid_header_ns"], base, base + 500_000_000)
+        bag, "/camera_top/D455/color/image_raw", tail["last_valid_header_ns"], base, base + 500_000_000)
     assert header == base + 190_000_000 and received == base + 390_000_000
     assert before == (bag / "bag_0.db3").read_bytes()
 
@@ -371,7 +416,7 @@ def test_status_poll_period_is_shorter_than_live_stale_freshness():
 def test_frame_before_stale_does_not_select_a_distant_or_later_image(tmp_path, monkeypatch):
     module, bag, base = stale_bag(tmp_path, monkeypatch, [], [(50, 50), (211, 210)])
     with pytest.raises(ValueError, match="100 ms"):
-        module.recorded_frame_before_header(bag, "/camera_top/color/image_raw",
+        module.recorded_frame_before_header(bag, "/camera_top/D455/color/image_raw",
                                             base + 200_000_000, base, base + 500_000_000)
 
 
@@ -499,3 +544,77 @@ def test_ros_callback_drain_handles_multiple_sources_but_has_a_work_budget(monke
     monkeypatch.setattr(module.time, 'monotonic', lambda: next(clock))
     module.drain_ros_callbacks(object(), limit=32, budget_sec=.005)
     assert len(calls) == 1
+
+
+def test_task_completion_is_independent_of_skill_progress(recorder):
+    result = recorder.annotate({"kind": "task_complete", "value": "success",
+        "source_topic": recorder.frame_topics[0], "header_stamp_ns": 123})
+    assert result["annotation"]["header_stamp_ns"] == 123
+    assert result["annotation"]["recorded_at_unix_ns"] > 0
+    with pytest.raises(ValueError, match="重复"):
+        recorder.annotate({"kind": "task_complete", "value": "success",
+            "source_topic": recorder.frame_topics[0], "header_stamp_ns": 124})
+
+
+def test_task_completion_requires_camera_and_cannot_label_skill(recorder):
+    with pytest.raises(ValueError, match="相机"):
+        recorder.annotate({"kind": "task_complete", "value": "success"})
+    recorder.metadata.update(mode="skill", skill="pick_and_place_banana_in_box")
+    with pytest.raises(ValueError, match="完整任务"):
+        recorder.annotate({"kind": "task_complete", "value": "success",
+            "source_topic": recorder.frame_topics[0], "header_stamp_ns": 123})
+
+
+def test_task_complete_and_stop_verifies_and_trims_original_header(recorder, monkeypatch):
+    base = 1_800_000_000_000_000_000
+    recorder.metadata.update(started_at_unix_ns=base, ready_at_unix_ns=base,
+        required_topics=[], task_metadata={"arm_mode": "BIMANUAL"})
+    recorder.topics, recorder.expected_fps = [], {}
+    recorder.process = SimpleNamespace(poll=lambda: None)
+    recorder.ready_monotonic_ns = None
+    monkeypatch.setattr(recorder, "_sample_clock", lambda: None)
+    monkeypatch.setattr(recorder, "_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(recorder, "_terminate", lambda: None)
+    monkeypatch.setattr(recorder, "status", lambda: {"state": recorder.metadata["state"]})
+    globals_ = recorder.stop.__globals__
+    monkeypatch.setitem(globals_, "inspect_bag", lambda *args: {})
+    monkeypatch.setitem(globals_, "recorded_header_exists", lambda *args: True)
+    monkeypatch.setattr(globals_["time"], "time_ns", lambda: base + 5_000_000_000)
+    monkeypatch.setattr(globals_["time"], "sleep", lambda _: None)
+    recorder.complete_and_stop({"source_topic": recorder.frame_topics[0],
+                                "header_stamp_ns": base + 4_000_000_000})
+    assert recorder.metadata["state"] == "stopped"
+    assert recorder.metadata["stop_reason"] == "task_complete"
+    assert recorder.metadata["trim_boundary_ns"] == base + 4_000_000_000
+    assert recorder.metadata["raw_stopped_at_unix_ns"] == base + 5_000_000_000
+    assert recorder.metadata["auto_trim_source"] == "task_complete_camera_header"
+    assert recorder.metadata["annotations"][0]["verified_in_bag"] is True
+
+
+@pytest.mark.parametrize("reason", ["duration_limit", "stale_tail"])
+def test_task_automatic_stop_does_not_invent_success(recorder, monkeypatch, reason):
+    base = 1_800_000_000_000_000_000
+    recorder.metadata.update(started_at_unix_ns=base, ready_at_unix_ns=base,
+        required_topics=[], task_metadata={"arm_mode": "BIMANUAL"})
+    recorder.topics, recorder.expected_fps = [], {}
+    recorder.process = SimpleNamespace(poll=lambda: None)
+    recorder.ready_monotonic_ns = None
+    monkeypatch.setattr(recorder, "_sample_clock", lambda: None)
+    monkeypatch.setattr(recorder, "_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(recorder, "_terminate", lambda: None)
+    monkeypatch.setattr(recorder, "status", lambda: {"state": recorder.metadata["state"]})
+    globals_ = recorder.stop.__globals__
+    monkeypatch.setitem(globals_, "inspect_bag", lambda *args: {})
+    monkeypatch.setattr(globals_["time"], "time_ns", lambda: base + 5_000_000_000)
+    monkeypatch.setattr(globals_["time"], "sleep", lambda _: None)
+    recorder.stop(reason=reason)
+    assert recorder.metadata["annotations"] == []
+    assert recorder.metadata.get("outcome") != "success"
+    assert "auto_completion_candidate" not in recorder.metadata
+
+
+def test_task_complete_rejects_preroll_preview_without_stopping(recorder, monkeypatch):
+    recorder.metadata["ready_at_unix_ns"] = 200
+    with pytest.raises(ValueError, match="就绪前"):
+        recorder.complete_and_stop({"source_topic": recorder.frame_topics[0], "header_stamp_ns": 199})
+    assert recorder.metadata["state"] == "recording" and recorder.metadata["annotations"] == []

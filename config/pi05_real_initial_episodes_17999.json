@@ -1,0 +1,15 @@
+{
+  "说明": "本轮固定选择的十条成功完整任务 Episode；从原始 rosbag 核对初始反馈，不再读取导出数据集。",
+  "samples": [
+    {"episode": "episode_000046"},
+    {"episode": "episode_000047"},
+    {"episode": "episode_000061"},
+    {"episode": "episode_000062"},
+    {"episode": "episode_000063"},
+    {"episode": "episode_000065"},
+    {"episode": "episode_000067"},
+    {"episode": "episode_000068"},
+    {"episode": "episode_000069"},
+    {"episode": "episode_000070"}
+  ]
+}

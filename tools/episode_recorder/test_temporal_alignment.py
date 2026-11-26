@@ -25,6 +25,7 @@ def phased_episode(tmp_path, invalid=None, stop_index=None, transport_fault=None
             'started_at_unix_ns': BASE - 20_000_000, 'ready_at_unix_ns': BASE,
             'stopped_at_unix_ns': BASE + 3_600_000_000,
             'task_metadata': {'arm_mode': 'LEFT', 'time_domain': 'unix_ns',
+                              'language_instruction': '用左臂抓起香蕉并放入盒中',
                               'action_space': 'absolute_joint_position_7',
                               'action_provenance': 'human_demonstration',
                               'calibration_version': 'synthetic-calibration',
@@ -89,6 +90,23 @@ def read(path):
     return converter.read_episode(path, ['left'], 10, 100_000_000, 2_000_000,
                                   input_format='can-vector', max_source_skew_ns=30_000_000,
                                   extract_valid_segments=True)
+
+
+def test_source_failure_is_not_overwritten_by_an_older_bad_rgb_candidate(tmp_path):
+    path, original = phased_episode(tmp_path)
+    before = converter.source_digest(path)
+    snapshot = {**original, 'started_at_unix_ns': BASE + 120_000_000}
+    meta, frames = converter.read_episode(
+        path, ['left'], 10, 100_000_000, 2_000_000,
+        input_format='can-vector', max_source_skew_ns=30_000_000,
+        extract_valid_segments=True, require_training_contract=False,
+        _metadata_override=snapshot)
+    first = meta['_quality']['rejected_frames'][0]
+    assert first['target_timestamp_ns'] == snapshot['started_at_unix_ns']
+    assert '录制区间' in first['reason']
+    assert 'RGB 之间' not in first['reason']
+    assert len(frames) >= 25
+    assert converter.source_digest(path) == before
 
 
 def test_15fps_rgb_phase_keeps_10fps_grid_and_real_causal_sources(tmp_path):

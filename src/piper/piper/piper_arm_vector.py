@@ -22,7 +22,7 @@ def stamp_ns(stamp):
 
 class ArmVectorAssembler:
     def __init__(self, side, kind, max_age_ns=100_000_000, max_skew_ns=30_000_000,
-                 future_tolerance_ns=10_000_000):
+                 future_tolerance_ns=10_000_000, coherent_only=False):
         if side not in ('left', 'right') or kind not in FRAME_IDS:
             raise ValueError('unknown side or source kind')
         if min(max_age_ns, max_skew_ns, future_tolerance_ns) < 0:
@@ -36,6 +36,9 @@ class ArmVectorAssembler:
         self.max_skew_ns = max_skew_ns
         self.future_tolerance_ns = future_tolerance_ns
         self._frames = [None] * 4
+        self.coherent_only = coherent_only
+        self._complete_frames = [None] * 4
+        self._updated = set()
 
     def add(self, frame):
         """Accept only the expected source, frame identity and finite decoded values."""
@@ -57,12 +60,19 @@ class ArmVectorAssembler:
         if previous is not None and timestamp < previous[0]:
             return False
         self._frames[index] = (timestamp, tuple(values))
+        self._updated.add(index)
+        if len(self._updated) == 4:
+            stamps = [item[0] for item in self._frames]
+            if max(stamps) - min(stamps) <= self.max_skew_ns:
+                self._complete_frames = list(self._frames)
+                self._updated.clear()
         return True
 
     def snapshot(self, now_ns):
         """Return source stamps and explicit rejection flags at the requested Unix time."""
-        stamps = [item[0] if item else 0 for item in self._frames]
-        missing = [item is None for item in self._frames]
+        frames = self._complete_frames if self.coherent_only else self._frames
+        stamps = [item[0] if item else 0 for item in frames]
+        missing = [item is None for item in frames]
         stale = [bool(stamp and now_ns - stamp > self.max_age_ns)
                  for stamp in stamps]
         future = any(stamp > now_ns + self.future_tolerance_ns for stamp in stamps)
@@ -71,7 +81,7 @@ class ArmVectorAssembler:
                 if len(present_stamps) == 4 else 0)
         time_inconsistent = future or skew > self.max_skew_ns
         position = [0.0] * 7
-        for index, item in enumerate(self._frames):
+        for index, item in enumerate(frames):
             if item:
                 start = index * 2 if index < 3 else 6
                 position[start:start + len(item[1])] = item[1]

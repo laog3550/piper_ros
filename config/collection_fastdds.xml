@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <!-- 采集服务和桌面预览使用 UDP，避免残留共享内存端口导致能发现相机却收不到图像。 -->
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>piper_collection_udp</transport_id>
+      <type>UDPv4</type>
+      <!-- 三路 640x480 rgb8 突发数据超过默认 UDP 接收缓冲；保留整帧并减少重传。 -->
+      <receiveBufferSize>4194304</receiveBufferSize>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="piper_collection_participant" is_default_profile="true">
+    <rtps>
+      <userTransports><transport_id>piper_collection_udp</transport_id></userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

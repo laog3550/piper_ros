@@ -27,6 +27,8 @@ from skill_web_console import provisional_collection_versions
 
 HERE = Path(__file__).parent
 TOPICS = [f"/camera_{name}/color/image_raw" for name in ("wrist_left", "wrist_right", "top")]
+TOPICS[2] = '/camera_top/D455/color/image_raw'
+RGB_RATES = (15, 10, 30)
 DEPTH_TOPICS = [f"/camera_{name}/depth/image_raw" for name in ("wrist_left", "wrist_right")]
 DEPTH_TOPICS.append("/camera_top/D455/aligned_depth_to_color/image_raw")
 
@@ -44,10 +46,12 @@ def publish(node, stop):
     joint_publishers = {arm: node.create_publisher(PiperArmVector, f"/piper_vector/{arm}/slave_feedback", 10)
                         for arm in ("left", "right")}
     next_frame = time.monotonic()
+    frame_index = 0
     while not stop.is_set():
         image.header.stamp = node.get_clock().now().to_msg()
-        for publisher in images:
-            publisher.publish(image)
+        for publisher, rate in zip(images, RGB_RATES):
+            if frame_index % (30 // rate) == 0:
+                publisher.publish(image)
         depth.header.stamp = image.header.stamp
         for publisher in depths:
             publisher.publish(depth)
@@ -61,6 +65,7 @@ def publish(node, stop):
             vector.valid = True
             publisher.publish(vector)
         next_frame += 1 / 30
+        frame_index += 1
         stop.wait(max(0, next_frame - time.monotonic()))
 
 
@@ -86,7 +91,9 @@ def main():
         config = {"output_dir": str(Path(temp) / "episodes"),
                   "topics": [*TOPICS, *DEPTH_TOPICS, "/synthetic/feedback",
                              "/piper_vector/left/slave_feedback", "/piper_vector/right/slave_feedback"],
-                  "frame_topics": [*TOPICS, *DEPTH_TOPICS], "min_free_gb": 0, "startup_timeout_sec": 15}
+                  "frame_topics": [*TOPICS, *DEPTH_TOPICS], "min_free_gb": 0, "startup_timeout_sec": 15,
+                  "expected_fps": dict(zip(TOPICS, RGB_RATES)),
+                  "camera_sync_startup_sec": 0.5}
         config_path.write_text(json.dumps(config))
         socket_path = Path(config["output_dir"]) / "recorder.sock"
         rclpy.init()
@@ -117,7 +124,8 @@ def main():
             try:
                 if time.monotonic() > deadline:
                     raise AssertionError(f"超时：{stage[0]}，状态 {window.state}，提示 {window.message.text()}")
-                if stage[0] == "ready" and window.state == "idle" and all(fps >= 25 for fps in window.display_fps):
+                if stage[0] == "ready" and window.state == "idle" and all(
+                        fps >= .8 * rate for fps, rate in zip(window.display_fps, RGB_RATES)):
                     assert all(image.pixmap() for image in window.depth_images)
                     preview_p95_ms[0] = [round(sorted(samples)[int(0.95 * (len(samples) - 1))], 1)
                                           for samples in window.display_latency_samples]
@@ -149,6 +157,12 @@ def main():
                     metadata = recorder_request(socket_path, {"action": "status"})["metadata"]
                     assert metadata["stop_reason"] == "duration_limit"
                     assert metadata["recorded_duration_sec"] >= 5
+                    sync = metadata['camera_sync_monitor']
+                    assert sync['checked_samples'] >= 30 and sync['rejected_samples'] == 0, sync
+                    assert sync['source_fps_policy'] == 'independent_sources'
+                    for topic, rate in zip(TOPICS, RGB_RATES):
+                        assert .85 * rate < sync['source_header_stats'][topic]['observed_fps'] < 1.15 * rate
+                    assert metadata['startup_data_readiness']['camera_sync']['checked_samples'] >= 5
                     assert set(metadata["task_metadata"]["initial_conditions"]["joint_positions"]) == {"left", "right"}
                     assert [a["kind"] for a in metadata["annotations"]] == [
                         "skill_start", "skill_complete", "skill_start",
@@ -273,6 +287,16 @@ def main():
                     window.mode.setCurrentIndex(0)
                     window.start.click(); stage[0] = "discard_start"
                 elif stage[0] == "discard_start" and window.state == "recording":
+                    assert window.arm_mode.currentData() == "BIMANUAL"
+                    assert window.finish_task.isEnabled()
+                    window.finish_task.click(); stage[0] = "task_finishing"
+                elif stage[0] == "task_finishing" and window.state == "stopped":
+                    meta = recorder_request(socket_path, {"action": "status"})["metadata"]
+                    markers = [a for a in meta["annotations"] if a["kind"] == "task_complete"]
+                    assert len(markers) == 1 and markers[0]["verified_in_bag"] is True
+                    assert meta["stop_reason"] == "task_complete"
+                    assert meta["trim_boundary_ns"] == markers[0]["header_stamp_ns"]
+                    assert window.outcome.currentText() == "成功"
                     window.action("discard"); stage[0] = "discarding"
                 elif stage[0] == "discarding" and window.state == "idle":
                     print(f"桌面预览帧率：{window.display_fps}；接收至显示延迟 p95：{preview_p95_ms[0]} ms；"

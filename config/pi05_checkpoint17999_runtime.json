@@ -1,0 +1,36 @@
+{
+  "说明": "只读取用户授权的 checkpoint17999 与归一化资产。指纹和模型结构固定自范围收紧前已读取的核验信息；不重新读取外部训练、评估目录。",
+  "checkpoint": "/home/mips/pi05_datas/training_runs/banana_complete_resume_7999_add10000_b16_20261125/checkpoints/pi05_piper_complete_resume_7999_add10000_b16/banana_20261125/17999",
+  "openpi_root": "/home/mips/piper_ros/.offline/real_17999_runtime/openpi",
+  "openpi_commit": "215abfb217dbac7d5f1273282331b9b1866c0479",
+  "normalization": "assets/local/banana_complete_bimanual_20261123/norm_stats.json",
+  "model": {
+    "action_dim": 32,
+    "action_horizon": 16,
+    "max_token_len": 200,
+    "dtype": "bfloat16",
+    "paligemma_variant": "gemma_2b_lora",
+    "action_expert_variant": "gemma_300m_lora",
+    "pi05": true,
+    "discrete_state_input": true,
+    "pytorch_compile_mode": "max-autotune"
+  },
+  "sha256": {
+    "_CHECKPOINT_METADATA": "283692daad36369efc74c170ea34d3045c87f4de613175d214454766d3402afc",
+    "assets/local/banana_complete_bimanual_20261123/norm_stats.json": "8a50b5502f34eeaf9dc4457057b3ebe482c8c796ddc955178f0b2a2fce5a2c02",
+    "params/_METADATA": "88464a384c524c50fa1a92c1685d23a79570c62807a0ccf021f5f9307fff137c",
+    "params/_sharding": "54899ee3f4d45eee96ddada379a19a9da1324792b141fa0449608620571e6b01",
+    "params/array_metadatas/process_0": "da5f8952b77ab352fa92e3e58d742bfe0db5b9c1b956212f8279895b9df03721",
+    "params/d/328b37d768abfaa814581235bf8aa7bc": "b838b00d6c28f7334741b3205e244ab7bb46f4075dfc352261d6d90bc8901b9d",
+    "params/manifest.ocdbt": "d0ce7293742e479fc1b6a5030602db160f92baf35a02bc6456f17feab1840d67",
+    "params/ocdbt.process_0/d/013f3459368adfe50baf320fd09dc786": "3c5ddc9e059e645add44b2e646f469a1e7c667302cc0defdf92d3993cc85f203",
+    "params/ocdbt.process_0/d/11a1651116235bd169235b6ce331b9a7": "d7bffc5c60d1b31469e09adaa1737ff3b1e0b01e387ebc5ce2a3798c14ff64ba",
+    "params/ocdbt.process_0/d/5e0ed5a47a60f76d9ac29ff49c549cb6": "f939330acd61d87e6964df570f220cec056ead8f8c5de207434cd447cb15b206",
+    "params/ocdbt.process_0/d/736f8108c6bd6a38ac62c93fd132ba54": "e5fc7b882ce915348e7eae92d6bff0c2b78593f0ec366d7e895d0f770ab2aec3",
+    "params/ocdbt.process_0/d/a10e6ec9d847cbbce4765d0543b150a1": "fff2f8b328c86ab34912c01d5758210df1805bcd73e3709be401d1989b9b18c3",
+    "params/ocdbt.process_0/d/a73d809270ba629e3483d1406e35daac": "40386abadd82ff37e2c91eb5679abd7cced6b89e9a2cd220f68c04592317c076",
+    "params/ocdbt.process_0/d/c9631e9c4dd1e6b7ca898b14d97f002a": "32870515c035a7006b7b066cfe18a31a1d45a7c472fb02e17542e2734d42b2f3",
+    "params/ocdbt.process_0/d/f73269710bbf6b13c7112dfea17776be": "e43163c6c67941f90156dcc5ae501720f0e0ea0dabfe8651c50b5c3aca84ff33",
+    "params/ocdbt.process_0/manifest.ocdbt": "498ed43fd6b8134a0b6d913cbb9396db04d604ae744ccf63a884b76e4a80ab22"
+  }
+}

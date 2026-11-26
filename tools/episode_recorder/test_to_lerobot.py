@@ -22,6 +22,7 @@ def fixture(root, name, *, missing_action=False, bad_dimension=False, bad_stamp=
         "started_at_unix_ns": 1_799_999_999_900_000_000,
         "stopped_at_unix_ns": 1_800_000_000_000_000_000 + frame_count * 100_000_000,
         "task_metadata": {"arm_mode": arm_mode, "time_domain": "unix_ns",
+                          "language_instruction": "抓起方块并放到指定位置",
                           "action_space": "absolute_joint_position_7",
                           "action_provenance": "human_demonstration",
                           "calibration_version": "synthetic-calibration",
@@ -72,7 +73,7 @@ def test_synthetic_rosbag_maps_rgb_state_action(tmp_path):
     assert frames[1]["observation.images.left_wrist_rgb"][0, 0, 0] == 1
     assert frames[0]["observation.state"].shape == (7,)
     assert frames[0]["action"].shape == (7,)
-    assert frames[0]["task"] == "抓取方块"
+    assert frames[0]["task"] == "抓起方块并放到指定位置"
 
 
 def test_bimanual_order_and_cameras(tmp_path):
@@ -180,6 +181,7 @@ def vector_fixture(root, name, *, verified=True, valid=True, wrong_source=False,
         "started_at_unix_ns": base - 20_000_000,
         "stopped_at_unix_ns": base + frame_count * period_ns + 20_000_000,
         "task_metadata": {"arm_mode": "BIMANUAL", "time_domain": "unix_ns",
+                          "language_instruction": "抓起方块并放到指定位置",
                           "action_space": "absolute_joint_position_7",
                           "action_provenance": "human_demonstration",
                           "calibration_version": "synthetic-calibration",
@@ -310,6 +312,33 @@ def test_follower_next_state_uses_feedback_when_master_target_has_gap(tmp_path):
     assert frames[0]["action"].tolist() == frames[1]["observation.state"].tolist()
 
 
+def test_follower_action_reference_preserves_integer_epoch_nanoseconds(tmp_path):
+    from copy import deepcopy
+
+    def offset_camera_header(topic, index, message):
+        if topic in converter.CAMERAS.values():
+            message.header = deepcopy(message.header)
+            message.header.stamp.nanosec += 17
+        return message
+
+    episode = vector_fixture(tmp_path, "episode_000001", frame_count=100,
+                             transform=offset_camera_header)
+    _, frames = converter.read_episode(
+        episode, ["left", "right"], 10, 30_000_000, 2_000_000,
+        input_format="can-vector", extract_valid_segments=True,
+        max_source_skew_ns=30_000_000,
+        require_training_contract=False, action_source="follower_next_state")
+    assert frames
+    for frame in frames:
+        alignment = frame["__alignment__"]
+        anchor = alignment["reference_timestamp_ns"]
+        target = frame["__action_target_timestamp_ns__"]
+        assert anchor % 256 == 17
+        assert type(target) is int
+        assert type(alignment["action_offset_ns"]) is int
+        assert alignment["action_reference_timestamp_ns"] == target == anchor + 100_000_000
+
+
 def test_follower_next_state_contract_requires_matching_provenance(tmp_path):
     episode = vector_fixture(tmp_path, "episode_000001")
     meta = json.loads((episode / "episode.json").read_text(encoding="utf-8"))
@@ -347,6 +376,32 @@ def test_can_vector_gripper_calibration_preserves_arm_mapping(tmp_path):
     assert all(not item["raw_valid"] and not item["raw_gripper_mapping_verified"]
                and item["gripper_calibration_applied"]
                for item in frames[0]["__source_vector_quality__"].values())
+
+
+def test_raw_signed_export_preserves_values_and_bound_mapping_evidence(tmp_path):
+    calibration = converter.load_gripper_calibration(
+        Path(__file__).parents[2] / "config/gripper_collection_calibration.20261105.json")
+    raw = {topic: [-0.003, 0.105, 0.105, 0.105, 0.105, 0.105]
+           for topic in calibration["streams"]}
+    episode = vector_fixture(tmp_path, "episode_000001", verified=False, valid=False,
+                             gripper_raw=raw)
+    _, frames = converter.read_episode(episode, ["left", "right"], 10, 30_000_000,
+                                       2_000_000, input_format="can-vector",
+                                       gripper_calibration=calibration, gripper_space="raw")
+    for field in ("action", "observation.state"):
+        np.testing.assert_array_equal(frames[0][field][[6, 13]], np.float32([-0.003, -0.003]))
+        np.testing.assert_array_equal(frames[1][field][[6, 13]], np.float32([0.105, 0.105]))
+    assert all(not item["gripper_calibration_applied"] and item["gripper_space"] == "raw"
+               for item in frames[0]["__source_vector_quality__"].values())
+    with pytest.raises(ValueError, match="夹爪映射未核实"):
+        converter.read_episode(episode, ["left", "right"], 10, 30_000_000,
+                               2_000_000, input_format="can-vector", gripper_space="raw")
+    unrelated_invalid = vector_fixture(tmp_path, "episode_000002", valid=False, verified=True,
+                                       gripper_raw=raw)
+    with pytest.raises(ValueError, match="valid=false"):
+        converter.read_episode(unrelated_invalid, ["left", "right"], 10, 30_000_000,
+                               2_000_000, input_format="can-vector",
+                               gripper_calibration=calibration, gripper_space="raw")
 
 
 @pytest.mark.parametrize("kwargs,match", [
@@ -397,6 +452,7 @@ def test_real_lerobot_roundtrip(tmp_path, input_format, arm_mode, dimension):
     assert {entry["split"] for entry in manifest["episodes"]} == {"train", "test"}
     assert len({entry["episode_id"] for entry in manifest["episodes"]}) == 2
     assert all(entry["frames"] == 2 for entry in manifest["episodes"])
+    assert all(entry["task_text"] == "抓起方块并放到指定位置" for entry in manifest["episodes"])
     stamps = [json.loads(line) for line in (output / "source_timestamps.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(stamps) == 4
     for split in ("train", "test"):
@@ -404,7 +460,7 @@ def test_real_lerobot_roundtrip(tmp_path, input_format, arm_mode, dimension):
         assert dataset.meta.total_episodes == 1
         assert len(dataset) == 2
         first, second = dataset[0], dataset[1]
-        assert first["task"] == second["task"] == "抓取方块"
+        assert first["task"] == second["task"] == "抓起方块并放到指定位置"
         assert tuple(first["action"].shape) == (dimension,)
         assert tuple(first["observation.state"].shape) == (dimension,)
         assert tuple(first["observation.images.top_rgb"].shape) == (3, 480, 640)

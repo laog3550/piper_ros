@@ -11,7 +11,7 @@ from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from atomic_skill_sft import SKILLS, STATE_UNIT, TIMESTAMP_TOPICS, expected_features, inspect, main
+from atomic_skill_sft import SKILLS, STATE_UNIT, TIMESTAMP_TOPICS, expected_features, inspect, main, check_source
 from piper_pi05_openpi import digest, episode_source_digest
 
 
@@ -38,11 +38,12 @@ class AtomicSkillGateTest(unittest.TestCase):
             (source / "bag").mkdir(parents=True)
             (source / "episode.json").write_text(json.dumps({
                 "schema_version": 2, "state": "saved", "mode": "skill", "episode_id": episode_id,
-                "skill": skill, "outcome": "success", "task": task_text,
+                "skill": skill, "outcome": "success", "task": "合成管理名称",
                 "frame_topics": [TIMESTAMP_TOPICS["top_rgb"]],
                 "annotations": [{"kind": "outcome", "value": "success"},
                                 {"kind": "skill_complete", "value": skill, **completion}],
                 "task_metadata": {"arm_mode": mode, "time_domain": "unix_ns",
+                                  "language_instruction": task_text,
                                   "initial_conditions": {"perturbation_id": group_id},
                                   "action_space": "absolute_joint_position_7",
                                   "action_provenance": "human_demonstration",
@@ -145,6 +146,21 @@ class AtomicSkillGateTest(unittest.TestCase):
         source.write_text(json.dumps(meta))
         with self.assertRaisesRegex(ValueError, "摘要不匹配"):
             self.check(files, "pick_and_place_banana_in_box")
+
+    def test_source_task_name_cannot_replace_missing_instruction(self):
+        files = self.fixture()
+        row = json.loads((files[0] / "conversion_manifest.json").read_text())["episodes"][0]
+        annotation = json.loads(files[1].read_text())["episodes"][row["episode_id"]]
+        source = Path(row["source"])
+        path = source / "episode.json"
+        meta = json.loads(path.read_text())
+        meta["task"] = row["task_text"]
+        meta["task_metadata"].pop("language_instruction")
+        path.write_text(json.dumps(meta))
+        row["source_sha256"] = episode_source_digest(source)
+        annotation["source_sha256"] = row["source_sha256"]
+        with self.assertRaisesRegex(ValueError, "language_instruction"):
+            check_source(row, annotation, "LEFT", "pick_and_place_banana_in_box")
 
     def test_reject_perturbation_group_leak(self):
         files = self.fixture(same_group=True)

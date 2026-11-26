@@ -26,6 +26,7 @@ from skill_web_console import (ARM_TOPICS, Preview, recorder_request, start_requ
 
 HERE = Path(__file__).parent
 TOPICS = [f"/camera_{name}/color/image_raw" for name in ("wrist_left", "wrist_right", "top")]
+TOPICS[2] = "/camera_top/D455/color/image_raw"
 
 
 def wait_for(check, timeout=25):
@@ -78,6 +79,7 @@ def publisher(node, stop):
             joint.source_topic = f"/piper_direct/{arm}/slave_feedback"
             joint.source_stamps = [image.header.stamp] * 4
             joint.position = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.01]
+            joint.valid = True
             item.publish(joint)
         stop.wait(0.1)
 
@@ -197,7 +199,7 @@ def main():
     assert not unknown_convention["training_eligibility"]["eligible"]
     records = collection_version_records()
     records["data_convention_version"].pop("time_domain")
-    with patch("skill_web_console.collection_version_records", return_value=records):
+    with patch("collection_contract.collection_version_records", return_value=records):
         missing_time = start_request(raw_body, declared, FakePreview())["metadata"]
     assert "time_domain" not in missing_time
     assert missing_time["action_provenance"] == "human_demonstration"
@@ -306,7 +308,8 @@ def main():
             assert saved["state"] == "saved"
             assert Path(saved["path"]).parent == custom_save
             saved_meta = json.loads((Path(saved["path"]) / "episode.json").read_text())
-            assert len(saved_meta["annotations"]) == 7
+            assert len(saved_meta["annotations"]) == 8
+            assert saved_meta["annotations"][-1]["kind"] == "outcome"
             assert saved_meta["annotations"][1]["kind"] == "skill_complete"
             assert all(item["verified_in_bag"] for item in saved_meta["annotations"]
                        if item["kind"] == "skill_complete")
@@ -379,6 +382,15 @@ def main():
             assert outcomes[0]["annotation_origin"] == "save_selection"
             assert len(http(port, "/api/episodes")["result"]["episodes"]) == 2
             assert http(port, "/api/start", {"task": "丢弃测试", "language_instruction": "测试"})["result"]["state"] == "recording"
+            time.sleep(0.5)
+            finished = http(port, "/api/complete_and_stop", {"camera_index": 0})["result"]
+            assert finished["state"] == "stopped"
+            task_meta = finished["metadata"]
+            assert task_meta["task_metadata"]["arm_mode"] == "BIMANUAL"
+            marker = next(a for a in task_meta["annotations"] if a["kind"] == "task_complete")
+            assert marker["verified_in_bag"] is True
+            assert marker["source_topic"] == TOPICS[2]
+            assert task_meta["trim_boundary_ns"] == marker["header_stamp_ns"]
             assert http(port, "/api/discard", {})["result"]["state"] == "discarded"
             assert http(port, "/api/status")["result"]["state"] == "idle"
             print("合成 ROS 流、旧任务兼容、原始事实独立声明、数据约定与训练统计分离、独立训练待审、真实 Header 标注、重启与丢弃：通过")

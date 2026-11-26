@@ -18,7 +18,7 @@ from test_to_lerobot import fixture, vector_fixture
 
 
 def annotate(episode, skill="pick_and_place_banana_in_box", task="抓起香蕉并放入盒子中", outcome="success",
-             completion_index=-1, resolved=True, group_id="auto"):
+             completion_index=-1, resolved=True, group_id="auto", instruction=None):
     path = episode / "episode.json"
     meta = json.loads(path.read_text(encoding="utf-8"))
     arms = ["left", "right"] if skill in ("flip_box_lid_bimanual", "latch_box_lid_bimanual") else ["left"]
@@ -32,6 +32,7 @@ def annotate(episode, skill="pick_and_place_banana_in_box", task="抓起香蕉�
     meta.update(schema_version=2, mode="skill", skill=skill, active_skill=skill,
                 frame_topics=[exporter.CAMERAS["top_rgb"]],
                 task=task, outcome=outcome)
+    meta["task_metadata"]["language_instruction"] = task if instruction is None else instruction
     if group_id is not None:
         meta["task_metadata"]["initial_conditions"] = {
             "perturbation_id": episode.name if group_id == "auto" else group_id}
@@ -293,8 +294,8 @@ def test_success_sft_real_lerobot_roundtrip_and_failure_exclusion(tmp_path):
 
     source = tmp_path / "episodes"
     source.mkdir()
-    annotate(fixture(source, "episode_000001"), task="抓取第一根香蕉")
-    annotate(fixture(source, "episode_000002"), task="抓取第二根香蕉")
+    annotate(fixture(source, "episode_000001"), task="抓取第一根香蕉", instruction="用左臂把第一根香蕉放入盒中")
+    annotate(fixture(source, "episode_000002"), task="抓取第二根香蕉", instruction="用左臂把第二根香蕉放入盒中")
     annotate(fixture(source, "episode_000003"), task="失败抓取", outcome="failure")
     annotate(vector_fixture(source, "episode_000004"), skill="flip_box_lid_bimanual", task="将盒子的盖子翻过来")
     annotate(fixture(source, "episode_000005"), task="缺场景组", group_id=None)
@@ -316,7 +317,8 @@ def test_success_sft_real_lerobot_roundtrip_and_failure_exclusion(tmp_path):
         assert sample["action"].shape == (7,)
         assert sample["observation.images.top_rgb"].shape == (3, 480, 640)
         tasks.add(sample["task"])
-    assert tasks == {"抓取第一根香蕉", "抓取第二根香蕉"}
+    assert tasks == {"用左臂把第一根香蕉放入盒中", "用左臂把第二根香蕉放入盒中"}
+    assert {item["task_text"] for item in manifest["episodes"]} == tasks
 
 
 def test_v2_export_reaches_atomic_gate_with_external_labels(tmp_path):

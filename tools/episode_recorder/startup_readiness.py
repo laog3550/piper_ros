@@ -4,6 +4,7 @@ import sqlite3
 import struct
 import time
 from contextlib import closing
+from camera_sync import CameraSyncMonitor
 
 
 def header_ns(raw):
@@ -16,12 +17,15 @@ def header_ns(raw):
 
 
 class StartupReadiness:
-    def __init__(self, topics, vector_validator=None):
+    def __init__(self, topics, vector_validator=None, *, camera_topics=(), max_camera_skew_ms=40,
+                 camera_sync_startup_sec=5.0):
         self.topics = tuple(topics)
         self.vector_validator = vector_validator
         self.observations = {}
         self.persisted = {}
         self.last_error = '等待实际来源数据'
+        self.camera_sync = CameraSyncMonitor(camera_topics, max_skew_ms=max_camera_skew_ms,
+                                             startup_sec=camera_sync_startup_sec)
 
     def observe(self, topic, raw, *, wall_ns=None, monotonic_ns=None):
         wall_ns = time.time_ns() if wall_ns is None else wall_ns
@@ -38,11 +42,15 @@ class StartupReadiness:
                 raise ValueError('来源 Header 未前进')
         except ValueError as error:
             self.observations[topic] = {'count': 0, 'error': str(error)}
+            if topic in self.camera_sync.buffers:
+                self.camera_sync.input_errors += 1
+                self.camera_sync.recent.clear()
             return
         self.observations[topic] = {
             'count': previous.get('count', 0) + 1,
             'first_header_ns': previous.get('first_header_ns', stamp),
             'last_header_ns': stamp, 'received_monotonic_ns': monotonic_ns}
+        self.camera_sync.observe(topic, stamp)
 
     def ready(self, bag_dir, *, wall_ns=None, monotonic_ns=None):
         wall_ns = time.time_ns() if wall_ns is None else wall_ns
@@ -82,10 +90,14 @@ class StartupReadiness:
                     continue
             missing = set(self.topics) - self.persisted.keys()
         pending.extend(topic + '：等待首批数据落盘' for topic in sorted(missing))
+        self.camera_sync.advance(wall_ns)
+        if not self.camera_sync.ready():
+            pending.append('RGB 同步未就绪：' + (self.camera_sync.last_reason or
+                           f'等待连续 {self.camera_sync.startup_samples / 10:g} 秒合格图像组'))
         self.last_error = '；'.join(pending)
         return not pending
 
     def evidence(self):
         return {'policy': 'live_fresh_sources_and_committed_preroll_v1',
                 'live_sources': self.observations, 'recorded_sources': self.persisted,
-                'master_freshness_required': False}
+                'master_freshness_required': False, 'camera_sync': self.camera_sync.summary()}

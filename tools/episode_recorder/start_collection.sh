@@ -9,6 +9,10 @@ source install/setup.bash
 set -u
 MODE="${1:-recorder}"
 CONFIG="${2:-/tmp/piper_episode_config.json}"
+if [[ -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}${FASTDDS_DEFAULT_PROFILES_FILE:-}" ]]; then
+  export FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/config/collection_fastdds.xml"
+  export FASTDDS_DEFAULT_PROFILES_FILE="$FASTRTPS_DEFAULT_PROFILES_FILE"
+fi
 case "$MODE" in
   recorder)
     PYTHON="${PIPER_RECORDER_PYTHON:-/tmp/piper-atomic-venv/bin/python}"

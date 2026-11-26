@@ -9,11 +9,13 @@ import sqlite3
 import struct
 
 import yaml
+from camera_source_profile import episode_profile_acceptance
 
 from to_lerobot import (CAN_ACTIONS, CAN_STATES, ACTIONS, STATES, group_split, read_episode,
                         DOWNSTREAM_TRAINING_CHECKS, load_gripper_calibration, load_source_acceptance,
                         normalization_status, source_acceptance_for_episode, training_contract_reasons,
-                        select_sft_frames, sft_label)
+                        select_sft_frames, sft_label, complete_task_label, select_complete_task_frames,
+                        episode_language_instruction, TYPESTORE)
 
 CAMERAS = {"top_rgb": "/camera_top/D455/color/image_raw",
            "left_wrist_rgb": "/camera_wrist_left/color/image_raw",
@@ -105,12 +107,16 @@ def raw_can_bag_delay(bag_dir):
 def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
                  max_camera_gap_ms=100, max_camera_skew_ms=30, max_source_skew_ms=None,
                  gripper_calibration=None, extract_valid_segments=False, source_acceptance=None,
-                 action_source="master_target"):
+                 action_source="master_target", purpose="success_sft"):
     meta = json.loads((episode_path / "episode.json").read_text(encoding="utf-8"))
     info, counts = bag_info(episode_path / "bag" / "metadata.yaml")
     fields = meta.get("task_metadata") or {}
     if not isinstance(fields, dict):
         fields = {}
+    try:
+        instruction = episode_language_instruction(meta)
+    except ValueError:
+        instruction = None
     reasons = []
     if meta.get("state") != "saved":
         reasons.append("Episode 尚未保存完成")
@@ -119,7 +125,15 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
         acceptance = source_acceptance_for_episode(episode_path, meta, source_acceptance)
     except (ValueError, OSError) as error:
         reasons.append(str(error))
-    accepted_checks = acceptance["record"]["checks"] if acceptance else ()
+    accepted_checks = set(acceptance["record"]["checks"]) if acceptance else set()
+    camera_acceptance = None
+    try:
+        if "calibration" not in accepted_checks or fields.get("camera_source_profile"):
+            camera_acceptance = episode_profile_acceptance(episode_path, meta, TYPESTORE.deserialize_cdr)
+        if camera_acceptance:
+            accepted_checks.add("calibration")
+    except (ValueError, OSError) as error:
+        reasons.append(str(error))
     reasons.extend(training_contract_reasons(meta, fields.get("arm_mode"), accepted_checks, action_source))
     mode = fields.get("arm_mode")
     arms = ("left", "right") if mode == "BIMANUAL" else (
@@ -142,8 +156,13 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
     for arm in arms:
         if arm in STATES and not counts.get(CAMERAS[f"{arm}_wrist_rgb"], 0):
             reasons.append(f"缺少 {arm} 腕视 RGB")
-    label, label_reasons = sft_label(meta)
+    complete_task = purpose == "complete_task"
+    label, label_reasons = (complete_task_label if complete_task else sft_label)(meta)
     reasons.extend(label_reasons)
+    if complete_task and extract_valid_segments:
+        reasons.append("complete_task 不能只提取局部有效片段")
+    if complete_task and (fps != 10 or mode != "BIMANUAL"):
+        reasons.append("complete_task 需要 BIMANUAL、10 Hz")
     if label is not None and max_source_skew_ms is None:
         reasons.append("未指定 RGB、状态与示教目标 Header 的总体同步阈值 --max-source-skew-ms")
     aligned_frames = annotated_frames = candidate_frames = candidate_segments = 0
@@ -171,7 +190,8 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
                     gripper_calibration=gripper_calibration if input_format == "can-vector" else None,
                     extract_valid_segments=extract_valid_segments and input_format == "can-vector",
                     require_training_contract=not (extract_valid_segments and input_format == "can-vector"),
-                    action_source=action_source, source_acceptance=source_acceptance)
+                    action_source=action_source, source_acceptance=source_acceptance,
+                    purpose=purpose, gripper_space="raw" if complete_task else "zero-corrected")
                 aligned_frames = len(frames)
                 quality = validated["_quality"]
                 candidates = [item for item in quality["segments"] if item["meets_16_step_window"]]
@@ -180,7 +200,8 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
                 if extract_valid_segments and input_format == "can-vector" and not candidates:
                     reasons.append("没有满足 16 步窗口的连续有效片段")
                 if label is not None:
-                    selected, coverage = select_sft_frames(validated, frames, label, list(arms), input_format)
+                    selector = select_complete_task_frames if complete_task else select_sft_frames
+                    selected, coverage = selector(validated, frames, label, list(arms), input_format)
                     annotated_frames = len(selected)
                     quality = {**quality, **coverage}
             except (ValueError, OSError) as error:
@@ -202,7 +223,7 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
         "candidate_frame_count": candidate_frames,
         "skill_id": label["skill_id"] if label else meta.get("skill"),
         "group_id": label["group_id"] if label else None,
-        "task_text": label["task_text"] if label else meta.get("task"),
+        "task_text": label["task_text"] if label else instruction,
         "input_format": input_format, "action_source": action_source,
         "thresholds": {"fps": fps, "max_age_ms": max_age_ms,
                        "max_can_skew_ms": max_can_skew_ms,
@@ -212,11 +233,12 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
         "quality": quality,
         "latency": {"raw_can_bag": raw_can_bag_delay(episode_path / "bag") if input_format == "can-vector" else {},
                     "transport": (quality or {}).get("transport_diagnostics")},
-        "eligibility_scope": "source_sft_export", "training_ready": False,
+        "eligibility_scope": "complete_task" if complete_task else "source_sft_export", "training_ready": False,
         "data_convention_version": fields.get("data_convention_version"),
         "normalization_version": fields.get("normalization_version"),
         "training_normalization": normalization_status(fields),
         "source_export_acceptance": acceptance,
+        "camera_source_profile": camera_acceptance,
         "deferred_training_checks": {key: check for key, check in (
             fields.get("collection_contract_checks") or {}).items() if key in DOWNSTREAM_TRAINING_CHECKS}
             if isinstance(fields.get("collection_contract_checks", {}), dict) else {},
@@ -228,6 +250,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data_root", type=Path)
     parser.add_argument("--episode-root", type=Path)
+    parser.add_argument("--purpose", choices=("success_sft", "complete_task"), default="success_sft",
+                        help="完整任务使用 complete_task；默认保持原子技能门禁")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--gripper-calibration", type=Path,
                         help="can-vector 的左右主从及夹爪零点映射配置")
@@ -266,10 +290,16 @@ def main():
         rows += [audit_native(path.parent, args.fps, args.max_age_ms, args.max_can_skew_ms,
                               args.max_camera_gap_ms, args.max_camera_skew_ms,
                               args.max_source_skew_ms, gripper_calibration, args.extract_valid_segments,
-                              source_acceptance, args.action_source)
+                              source_acceptance, args.action_source, args.purpose)
                  for path in sorted(args.episode_root.rglob("episode.json"))
                  if (path.parent / "bag" / "metadata.yaml").exists()]
     eligible = [row for row in rows if row["eligible"]]
+    if args.purpose == "complete_task" and len({row["task_text"] for row in eligible}) > 1:
+        for row in eligible:
+            row["eligible"] = False
+            row["eligible_frame_count"] = 0
+            row["reasons"].append("完整任务批次语言指令不固定")
+        eligible = []
     split_ready = len({row["group_id"] for row in eligible}) >= 2
     if split_ready:
         group_splits, _ = group_split((row["group_id"] for row in eligible), args.test_percent)
@@ -279,7 +309,7 @@ def main():
               for skill in sorted({row.get("skill_id") for row in eligible})}
     report = {
         "schema_version": "piper_real_data_audit_v2", "sources": rows,
-        "eligibility_scope": "source_sft_export", "training_ready": False,
+        "eligibility_scope": "complete_task" if args.purpose == "complete_task" else "source_sft_export", "training_ready": False,
         "source_count": len(rows), "eligible_episode_count": len(eligible),
         "eligible_frame_count": sum(row.get("eligible_frame_count", 0) for row in eligible),
         "candidate_segment_count": sum(row.get("candidate_segment_count", 0) for row in rows),

@@ -14,7 +14,8 @@ import numpy as np
 from rosbags.rosbag2 import Reader
 from rosbags.typesys import get_types_from_msg
 
-from to_lerobot import CAN_STATES, TYPESTORE, VECTOR_TYPE, source_digest, stamp_value
+from to_lerobot import (CAN_STATES, TYPESTORE, VECTOR_TYPE, source_digest, stamp_value,
+                        episode_language_instruction)
 
 
 SOURCE_IDS = (0x2A5, 0x2A6, 0x2A7, 0x2A8)
@@ -36,6 +37,7 @@ ARMS = ("left", "right")
 
 def read_states(episode, max_can_skew_ns):
     metadata = json.loads((episode / "episode.json").read_text(encoding="utf-8"))
+    episode_language_instruction(metadata)
     if metadata.get("state") != "saved" or metadata.get("schema_version") not in (1, 2):
         raise ValueError("仅接受已保存的 Episode v1/v2")
     start = metadata.get("ready_at_unix_ns", metadata.get("started_at_unix_ns"))
@@ -146,6 +148,7 @@ def export(episode, output, repo_id, fps, max_age_ms, max_can_skew_ms,
 
     metadata, streams, rejected, raw_joints = read_states(
         episode, round(max_can_skew_ms * 1e6))
+    task = episode_language_instruction(metadata)
     selected, skipped = align_states(streams, fps, round(max_age_ms * 1e6),
                                      round(max_cross_arm_skew_ms * 1e6))
     names = [f"{arm}.{state}" for arm in ARMS for state in STATE_NAMES]
@@ -153,7 +156,6 @@ def export(episode, output, repo_id, fps, max_age_ms, max_can_skew_ms,
         repo_id=repo_id, fps=fps,
         features={"observation.state": {"dtype": "float32", "shape": (14,), "names": names}},
         root=output, robot_type="piper", use_videos=False)
-    task = metadata.get("task") or "从臂关节状态只读验收"
     raw_verified = 0
     segment_lengths = []
     segment_frames = 0

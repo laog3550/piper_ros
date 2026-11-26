@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import socket
 import sys
@@ -19,9 +20,10 @@ import numpy as np
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLayout,
     QLineEdit, QMainWindow, QMessageBox, QPushButton, QSpinBox, QTableWidget,
-    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QSizePolicy,
+    QTableWidgetItem, QTextEdit, QToolButton, QVBoxLayout, QWidget, QSizePolicy,
 )
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -32,14 +34,16 @@ from std_msgs.msg import String
 from piper_msgs.msg import PiperArmVector
 from preview_depth import DEPTH_MAX_METERS, camera_topics, depth_to_bgr, overlay_color_edges
 from episode_catalog import scan_episode_directory
+from episode_audit import audit_saved_episode, failure_report, STATUS_LABELS
 from skill_web_console import (SKILLS, ARM_TOPICS, start_request, annotation_request,
                                collection_contract_diagnostics, provisional_collection_versions)
 
 
 CAMERA_NAMES = ("左腕", "右腕", "顶部")
+PREVIEW_RECONNECT_SEC = 5.0
 SKILL_LABELS = ("抓起香蕉并放入盒子中（单臂）", "将盒子的盖子翻过来（双臂）", "扣上盒子的盖子（双臂）")
 TASK_TEXT = {
-    "task": ("香蕉入盒与盒盖操作", "先用单臂抓起香蕉并放入盒中，再双臂翻过盒盖并扣上盒盖"),
+    "task": ("香蕉入盒与盒盖操作", "先用单臂抓起香蕉并放入盒中，再双臂翻过盒盖并扣上盒盖，最后双臂回位"),
     SKILLS[0]: ("香蕉入盒", "用{arm}臂抓起香蕉并放入盒中"),
     SKILLS[1]: ("翻转盒盖", "用双臂将盒子的盖子翻过来"),
     SKILLS[2]: ("扣上盒盖", "用双臂扣上盒子的盖子"),
@@ -47,6 +51,46 @@ TASK_TEXT = {
 STATE_NAMES = {"idle": "空闲", "starting": "启动中", "recording": "录制中",
                "stopped": "已停止，待保存", "failed": "失败，待丢弃",
                "interrupted": "意外中断，待丢弃"}
+AUDIT_COLORS = {"pass": "#1f7a33", "partial": "#a86b00", "fail": "#a52121"}
+
+
+def audit_report_text(report):
+    """Show only findings that require attention; retain full report data separately."""
+    lines = [f"{report['verdict_text']} · {report.get('episode_id') or ''}".rstrip(' ·')]
+    issues = [check for check in report.get("checks", []) if check.get("status") != "pass"]
+    lines.extend(f"{check['label']}：{STATUS_LABELS.get(check['status'], check['status'])} · {check['detail']}"
+                 for check in issues)
+    if not issues:
+        lines.append("未发现采集质量异常")
+    for segment in report.get("segments", []):
+        if not segment["usable"]:
+            lines.append(f"不足 16 步的片段：{segment['frames']} 帧/{segment['windows']} 窗口")
+    return "\n".join(lines)
+
+
+def _source_rate_lines(stats):
+    return [f"{topic}：接收 Header 统计 {row['observed_fps']:.2f} fps"
+            for topic, row in stats.items() if isinstance(row.get('observed_fps'), (int, float))]
+
+
+def camera_sync_status(metadata):
+    report = (metadata or {}).get('camera_sync_monitor') or {}
+    if not report or report.get('status') == 'disabled':
+        return 'RGB 同步：待检查', ''
+    checked, rejected = report.get('checked_samples', 0), report.get('rejected_samples', 0)
+    errors = report.get('input_errors', 0)
+    skew = report.get('last_skew_ms')
+    current = f' · 当前 {skew:.1f} ms' if isinstance(skew, (int, float)) else ''
+    status = (f'异常 {rejected}/{checked} 帧' if rejected else
+              f'Header 异常 {errors} 次' if errors else '正常' if checked else '检查中')
+    tooltip = (f"RGB 偏差须 <{report.get('max_camera_skew_ms', 40):g} ms；"
+               f"已检查 {checked} 帧，异常 {rejected} 帧，Header 错误 {errors} 次。\n"
+               + (report.get('last_reason') or '') + '\n'
+               + '实时监测为预警，最终以录制数据的离线审核为准。')
+    rates = _source_rate_lines(report.get('source_header_stats', {}))
+    if rates:
+        tooltip += f"\n对齐网格 {report.get('fps', 10):g} Hz；原始相机帧率可不同。\n" + '\n'.join(rates)
+    return f'RGB 同步：{status}{current}', tooltip
 
 
 def completion_status_text(metadata):
@@ -55,12 +99,15 @@ def completion_status_text(metadata):
     if not candidate:
         return (metadata or {}).get("auto_completion_error") or ""
     parts = []
+    if candidate.get("candidate_origin") == "task_stale_tail_last_valid_camera":
+        parts.append("已选取 stale 裁剪末帧，选择成功并保存后自动记录任务完成，无需手动补标")
     offset = candidate.get("matched_offset_sec")
     if isinstance(offset, (int, float)):
         parts.append(f"候选完成 {offset:.3f}s")
     frames = candidate.get("contiguous_frames")
     if isinstance(frames, int):
-        parts.append(f"完成前连续 {frames} 帧（需 16）")
+        minimum = 31 if (metadata or {}).get("mode") == "task" else 16
+        parts.append(f"完成前连续 {frames} 帧（需 {minimum}）")
     total = candidate.get("source_validation_details", {}).get("segment_frames")
     if isinstance(total, int):
         parts.append(f"所在片段共 {total} 帧")
@@ -117,7 +164,8 @@ def recorder_request(socket_path, request):
 
 def completion_preview_key(metadata):
     metadata = metadata or {}
-    confirmed = [a for a in metadata.get('annotations', []) if a.get('kind') == 'skill_complete']
+    kind = 'task_complete' if metadata.get('mode') == 'task' else 'skill_complete'
+    confirmed = [a for a in metadata.get('annotations', []) if a.get('kind') == kind]
     frame = confirmed[0] if len(confirmed) == 1 else metadata.get('auto_completion_candidate')
     if not frame:
         return None
@@ -167,25 +215,55 @@ class Cameras:
         self.joints = {arm: None for arm in ARM_TOPICS}
         self.event = None
         self.frame_topics = set(config.get("frame_topics", ()))
-        qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
-                         reliability=ReliabilityPolicy.BEST_EFFORT,
-                         durability=DurabilityPolicy.VOLATILE)
+        self.image_qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
+                                   reliability=ReliabilityPolicy.BEST_EFFORT,
+                                   durability=DurabilityPolicy.VOLATILE)
+        self.image_subscriptions = {}
+        self.subscription_created_at = {}
         for kind, topics in enumerate((self.topics, self.depth_topics)):
             for index, topic in enumerate(topics):
                 if topic is None:
                     continue
-                self.node.create_subscription(Image, topic,
-                                              lambda msg, k=kind, i=index: self.on_image(k, i, msg), qos)
+                self.subscribe_image(kind, index, topic)
+        self.reconnect_timer = self.node.create_timer(1.0, self.reconnect_stale_images)
         for arm, topics in ARM_TOPICS.items():
             self.node.create_subscription(PiperArmVector, topics["slave_feedback"],
                                           lambda msg, side=arm: self.on_joint(side, msg), 10)
         self.node.create_subscription(String, "/collection/events", self.on_event, 10)
+
+    def subscribe_image(self, kind, index, topic):
+        key = (kind, index)
+        self.image_subscriptions[key] = self.node.create_subscription(
+            Image, topic, lambda msg, k=kind, i=index: self.on_image(k, i, msg), self.image_qos)
+        self.subscription_created_at[key] = time.monotonic()
+
+    def reconnect_stale_images(self):
+        # Run on the ROS executor so subscription replacement cannot race its wait set.
+        now = time.monotonic()
+        snapshot = self.frame_snapshot()
+        for key, subscription in list(self.image_subscriptions.items()):
+            kind, index = key
+            received_at = snapshot[kind][index][2]
+            if now - max(received_at, self.subscription_created_at[key]) < PREVIEW_RECONNECT_SEC:
+                continue
+            topic = (self.topics, self.depth_topics)[kind][index]
+            if not self.node.count_publishers(topic):
+                continue
+            self.node.destroy_subscription(subscription)
+            self.subscribe_image(kind, index, topic)
+            self.node.get_logger().warning(
+                f"{CAMERA_NAMES[index]}{'彩色' if kind == 0 else '深度'}连续无新帧，已重建预览订阅：{topic}")
 
     def on_image(self, kind, index, message):
         with self.lock:
             self.latest[kind][index] = message
             self.sequence[kind][index] += 1
             self.received_at[kind][index] = time.monotonic()
+            first = self.sequence[kind][index] == 1
+        if first:
+            self.node.get_logger().info(
+                f"收到{CAMERA_NAMES[index]}{'彩色' if kind == 0 else '深度'}首帧："
+                f"{message.width}x{message.height} {message.encoding}")
 
     def frame_snapshot(self):
         with self.lock:
@@ -263,6 +341,72 @@ class Cameras:
             self.event = event
 
 
+class CameraPreview(QLabel):
+    """Keep the preview widget exactly the size of the scaled camera frame."""
+
+    def __init__(self):
+        super().__init__("等待图像…")
+        self._source_pixmap = QPixmap()
+        self._preview_width = 280
+        self.setAlignment(Qt.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.set_preview_width(self._preview_width)
+
+    def set_preview_width(self, width):
+        self._preview_width = width
+        if self._source_pixmap.isNull():
+            self.setFixedSize(width, round(width * 3 / 4))
+        else:
+            scaled = self._source_pixmap.scaledToWidth(width, Qt.FastTransformation)
+            self.setFixedSize(scaled.size())
+            super().setPixmap(scaled)
+
+    def setPixmap(self, pixmap):
+        self._source_pixmap = pixmap
+        self.set_preview_width(self._preview_width)
+
+
+class CameraPanel(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMaximumWidth(972)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        spacing = self.layout().horizontalSpacing()
+        width = max(1, (self.width() - spacing * 2) // 3)
+        for preview in self.findChildren(CameraPreview):
+            preview.set_preview_width(width)
+
+
+class AuditResultDialog(QDialog):
+    def __init__(self, path, report, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("审核结果")
+        self.setSizeGripEnabled(True)
+        layout = QVBoxLayout(self)
+        title = QLabel(f"{Path(path).name} · {report['verdict_text']}")
+        title.setTextFormat(Qt.PlainText)
+        title.setWordWrap(True)
+        title.setStyleSheet(f"font-weight: bold; color: {AUDIT_COLORS.get(report['verdict'], '')}")
+        layout.addWidget(title)
+        details = QTextEdit()
+        details.setReadOnly(True)
+        details.setPlainText(audit_report_text(report))
+        layout.addWidget(details, 1)
+        buttons = QDialogButtonBox()
+        buttons.addButton("重新审核", QDialogButtonBox.AcceptRole)
+        buttons.addButton("关闭", QDialogButtonBox.RejectRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        available = self.screen().availableGeometry()
+        self.resize(min(900, max(1, available.width() - 40)),
+                    min(640, max(1, available.height() - 40)))
+        self.move(available.center() - self.rect().center())
+
+
 class Console(QMainWindow):
     def __init__(self, config, cameras):
         super().__init__()
@@ -272,7 +416,12 @@ class Console(QMainWindow):
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.catalog_pool = ThreadPoolExecutor(max_workers=1)
         self.depth_pool = ThreadPoolExecutor(max_workers=2)
+        self.audit_pool = ThreadPoolExecutor(max_workers=1)
         self.pending = {}
+        self.audit_pending = {}
+        self.audit_results = {}
+        self.gripper_calibration_path = config.get("gripper_calibration_path")
+        self.camera_profile_path = config.get("camera_profile_path")
         self._closing = False
         self.completion_preview = None
         self.completion_preview_requested = None
@@ -286,36 +435,42 @@ class Console(QMainWindow):
         self.display_latency_samples = [[] for _ in range(3)]
         self.fps_at = time.monotonic()
         self.setWindowTitle("Piper 数据采集控制台")
-        self.resize(1500, 1050)
+        available = self.screen().availableGeometry()
+        self.resize(min(1600, available.width() - 40), min(900, available.height() - 40))
 
         container = QWidget()
         self.setCentralWidget(container)
         layout = QVBoxLayout(container)
         self.state_label = QLabel("正在连接录制器…")
-        layout.addWidget(self.state_label)
-        camera_grid = QGridLayout()
-        layout.addLayout(camera_grid, 3)
+        self.state_label.setWordWrap(True)
+        state_bar = QHBoxLayout()
+        state_bar.addWidget(self.state_label, 1)
+        self.camera_sync_label = QLabel('RGB 同步：待检查')
+        state_bar.addWidget(self.camera_sync_label)
+        layout.addLayout(state_bar)
+        top = QHBoxLayout()
+        layout.addLayout(top)
+        self.camera_panel = CameraPanel()
+        camera_grid = QGridLayout(self.camera_panel)
+        camera_grid.setContentsMargins(0, 0, 0, 0)
+        camera_grid.setSizeConstraint(QLayout.SetNoConstraint)
+        top.addWidget(self.camera_panel, 3, Qt.AlignTop)
         self.images, self.depth_images, self.camera_labels, self.depth_labels = [], [], [], []
         for index, name in enumerate(CAMERA_NAMES):
             title = QLabel(name)
             title.setStyleSheet("font-weight: bold; font-size: 16px")
-            image = QLabel("等待图像…")
-            image.setAlignment(Qt.AlignCenter)
-            image.setMinimumWidth(260)
-            image.setFixedHeight(175)
-            image.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            image.setStyleSheet("background: #10151d; color: white")
-            info = QLabel(self.cameras.topics[index])
+            image = CameraPreview()
+            info = QLabel("等待图像…")
             info.setWordWrap(True)
-            depth_title = QLabel(f"深度 · 0–{DEPTH_MAX_METERS[index]:g} 米；灰色超距，黑色无效，白线为彩色轮廓")
-            depth_image = QLabel("等待深度图…")
-            depth_image.setAlignment(Qt.AlignCenter)
-            depth_image.setMinimumWidth(260)
-            depth_image.setFixedHeight(175)
-            depth_image.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            depth_image.setStyleSheet("background: #10151d; color: white")
-            depth_info = QLabel(self.cameras.depth_topics[index] or "")
+            info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            info.setToolTip(self.cameras.topics[index])
+            depth_title = QLabel(f"深度 · 0–{DEPTH_MAX_METERS[index]:g} 米")
+            depth_title.setToolTip("灰色超距，黑色无效，白线为彩色轮廓")
+            depth_image = CameraPreview()
+            depth_info = QLabel("等待深度图…")
             depth_info.setWordWrap(True)
+            depth_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            depth_info.setToolTip(self.cameras.depth_topics[index] or "")
             if self.cameras.depth_topics[index] is None:
                 depth_title.hide()
                 depth_image.hide()
@@ -332,87 +487,78 @@ class Console(QMainWindow):
             self.camera_labels.append(info)
             self.depth_labels.append(depth_info)
 
-        fields = QGridLayout()
-        layout.addLayout(fields)
-        fields.addWidget(QLabel("采集类型"), 0, 2)
+        form_panel = QWidget()
+        fields = QGridLayout(form_panel)
+        fields.setContentsMargins(12, 0, 0, 0)
+        top.addWidget(form_panel, 2, Qt.AlignTop)
+        fields.addWidget(QLabel("采集类型"), 3, 2)
         self.mode = QComboBox(); self.mode.addItem("完整任务", "task"); self.mode.addItem("原子技能", "skill")
-        fields.addWidget(self.mode, 0, 3)
-        fields.addWidget(QLabel("固定技能"), 1, 2)
+        fields.addWidget(self.mode, 3, 3)
+        fields.addWidget(QLabel("固定技能"), 4, 0)
         self.skill = QComboBox()
         for value, label in zip(SKILLS, SKILL_LABELS): self.skill.addItem(label, value)
-        fields.addWidget(self.skill, 1, 3)
-        fields.addWidget(QLabel("执行臂"), 2, 2)
+        self.skill.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.skill.setMinimumContentsLength(10)
+        fields.addWidget(self.skill, 4, 1)
+        fields.addWidget(QLabel("执行臂"), 4, 2)
         self.arm_mode = QComboBox()
         for value in ("LEFT", "RIGHT", "BIMANUAL"): self.arm_mode.addItem(value, value)
-        fields.addWidget(self.arm_mode, 2, 3)
-        fields.addWidget(QLabel("扰动编号"), 3, 2)
-        self.perturbation = QLineEdit(); fields.addWidget(self.perturbation, 3, 3)
-        fields.addWidget(QLabel("相机内参快照版本"), 4, 0)
-        self.calibration = QLineEdit(); fields.addWidget(self.calibration, 4, 1)
-        fields.addWidget(QLabel("数据约定版本"), 4, 2)
-        self.data_convention = QLineEdit(); fields.addWidget(self.data_convention, 4, 3)
-        defaults = provisional_collection_versions()
-        self.calibration.setText(defaults.get("calibration_version", ""))
-        self.data_convention.setText(defaults.get("data_convention_version", ""))
-        self.calibration.setToolTip("记录在线 CameraInfo 内参快照；训练所需相机身份、安装状态与内参仍须独立验收")
-        self.data_convention.setToolTip("记录原始数据顺序与单位；训练集归一化统计尚未生成")
-        self.contract = QLabel("训练契约：待检查")
-        self.contract.setWordWrap(True)
-        fields.addWidget(self.contract, 5, 0, 1, 4)
-        self.joint_labels = {}
-        for offset, arm in enumerate(("left", "right"), 6):
-            label = QLabel(f"{arm} 从臂：等待关节反馈")
-            fields.addWidget(label, offset, 0, 1, 4)
-            self.joint_labels[arm] = label
-        fields.addWidget(QLabel("本条任务名"), 0, 0)
+        fields.addWidget(self.arm_mode, 4, 3)
+        fields.addWidget(QLabel("任务名"), 0, 0)
         self.task = QLineEdit()
         self.task.setMaxLength(120)
         self.task.setToolTip("原子技能填写本条技能；完整任务填写总体任务。同一技能会保留上次填写内容")
-        fields.addWidget(self.task, 0, 1)
-        fields.addWidget(QLabel("本条语言指令"), 1, 0)
+        fields.addWidget(self.task, 0, 1, 1, 3)
+        fields.addWidget(QLabel("语言指令"), 1, 0)
         self.instruction = QTextEdit()
-        self.instruction.setFixedHeight(42)
+        self.instruction.setFixedHeight(64)
         self.instruction.setToolTip("原子技能只描述本条动作；切换技能时恢复各自的文本")
-        fields.addWidget(self.instruction, 1, 1)
-        fields.addWidget(QLabel("Episode 保存目录"), 2, 0)
+        fields.addWidget(self.instruction, 1, 1, 1, 3)
+        fields.addWidget(QLabel("保存目录"), 2, 0)
         save_location = QHBoxLayout()
         self.save_dir = QLineEdit(str(root))
         self.save_dir.setToolTip("保存时在此目录下自动创建 episode_000001 等目录；每个 Episode 可单独修改")
-        browse = QPushButton("选择文件夹…")
+        browse = QPushButton("浏览…")
         browse.clicked.connect(self.choose_save_dir)
         save_location.addWidget(self.save_dir, 1)
         save_location.addWidget(browse)
-        fields.addLayout(save_location, 2, 1)
-        fields.addWidget(QLabel("本条时长上限（完整任务/原子技能）"), 3, 0)
+        fields.addLayout(save_location, 2, 1, 1, 3)
+        fields.addWidget(QLabel("时长上限"), 3, 0)
         self.duration = QSpinBox()
         self.duration.setRange(1, 86400)
         self.duration.setValue(60)
-        self.duration.setSuffix(" 秒（到时自动停止）")
+        self.duration.setSuffix(" 秒")
+        self.duration.setToolTip("达到时长上限后自动停止录制")
         fields.addWidget(self.duration, 3, 1)
         fields.setColumnStretch(1, 1)
-
-        data_use = QLabel(
-            "数据用途：本窗口保存 RGB-D、按配置录制的机械臂/相机原始话题及任务结果，供回放和质量审计。"
-            "原子技能 Episode 可在标定、夹爪映射和逐帧审计通过后导出为 π0.5 候选数据；"
-            "完整任务与运行轨迹经人工核验后可整理为 Qwen 规划候选数据。"
-            "保存的 Episode 不会自动成为训练样本。")
-        data_use.setWordWrap(True)
-        layout.addWidget(data_use)
 
         controls = QHBoxLayout()
         layout.addLayout(controls)
         self.start = QPushButton("开始录制")
         self.stop = QPushButton("停止录制")
+        self.finish_task = QPushButton("完成并停止")
+        self.finish_task.setToolTip("完成全部步骤（包括回位）后点击，绑定顶部 RGB 时间戳；达到时长上限不默认成功")
         self.outcome = QComboBox()
         self.outcome.addItems(("选择结果", "成功", "失败"))
         self.save = QPushButton("保存 Episode")
         self.discard = QPushButton("丢弃 Episode")
-        for widget in (self.start, self.stop, self.outcome, self.save, self.discard):
+        for widget in (self.start, self.stop, self.finish_task, self.outcome, self.save, self.discard):
             controls.addWidget(widget)
-        self.message = QLabel("关闭本窗口不会中断录制；Rerun 可独立查看详细数据。")
+        self.details_toggle = QToolButton()
+        self.details_toggle.setText("标注与设置")
+        self.details_toggle.setCheckable(True)
+        self.details_toggle.setArrowType(Qt.RightArrow)
+        self.details_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        controls.addWidget(self.details_toggle)
+        self.message = QLabel("就绪")
+        self.message.setWordWrap(True)
         layout.addWidget(self.message)
-        marks = QHBoxLayout(); layout.addLayout(marks)
-        self.mark_start = QPushButton("开始下一技能")
+        self.details_panel = QWidget()
+        detail_layout = QVBoxLayout(self.details_panel)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        marks = QGridLayout()
+        detail_layout.addLayout(marks)
+        self.mark_start = QPushButton("开始下一技能", self.details_panel)
         self.mark_start.hide()
         self.mark_complete = QPushButton("录制后补标完成帧")
         self.mark_candidate = QPushButton("确认候选完成帧")
@@ -428,15 +574,44 @@ class Console(QMainWindow):
         self.review_offset = QLineEdit()
         self.review_offset.setPlaceholderText("完成时刻：录制开始后第几秒")
         self.review_offset.setMaximumWidth(230)
-        for widget in (self.mark_start, self.mark_complete, self.mark_candidate, self.mark_success,
-                       self.mark_failure, self.mark_exception, self.mark_recovery, self.mark_hold,
-                       self.trigger_reason, self.camera_ref, self.review_offset):
-            marks.addWidget(widget)
-        mark_help = QLabel("完整任务：录制中点击“标记当前技能成功”记录当前画面并进入下一技能。原子技能：可在成功时点击记录当前画面；到时自动停止只生成完成候选，需点击“确认候选完成帧”或录制后补标确认。任务结果为成功但完成帧/连续性未通过时，仍可保存为“成功待复核”，SFT 导出会继续严格检查。")
-        mark_help.setWordWrap(True)
-        layout.addWidget(mark_help)
+        for index, widget in enumerate((self.mark_complete, self.mark_candidate, self.mark_success,
+                                        self.mark_failure, self.mark_exception, self.mark_recovery,
+                                        self.mark_hold)):
+            marks.addWidget(widget, index // 4, index % 4)
+        marks.addWidget(self.trigger_reason, 2, 0, 1, 2)
+        marks.addWidget(self.camera_ref, 2, 2)
+        marks.addWidget(self.review_offset, 2, 3)
+        settings = QGridLayout()
+        detail_layout.addLayout(settings)
+        settings.addWidget(QLabel("相机内参版本"), 0, 0)
+        self.calibration = QLineEdit()
+        settings.addWidget(self.calibration, 0, 1)
+        settings.addWidget(QLabel("数据约定版本"), 0, 2)
+        self.data_convention = QLineEdit()
+        settings.addWidget(self.data_convention, 0, 3)
+        settings.addWidget(QLabel("扰动编号"), 0, 4)
+        self.perturbation = QLineEdit()
+        settings.addWidget(self.perturbation, 0, 5)
+        defaults = provisional_collection_versions()
+        self.calibration.setText(defaults.get("calibration_version", ""))
+        self.data_convention.setText(defaults.get("data_convention_version", ""))
+        self.calibration.setToolTip("记录在线 CameraInfo 内参快照；训练所需相机身份、安装状态与内参仍须独立验收")
+        self.data_convention.setToolTip("记录原始数据顺序与单位；训练集归一化统计尚未生成")
+        self.contract = QLabel("训练契约：待检查")
+        self.contract.setWordWrap(True)
+        detail_layout.addWidget(self.contract)
+        self.joint_labels = {}
+        for arm in ("left", "right"):
+            label = QLabel(f"{arm} 从臂：等待关节反馈")
+            label.setWordWrap(True)
+            detail_layout.addWidget(label)
+            self.joint_labels[arm] = label
         self.annotation_label = QLabel("尚无标注")
-        layout.addWidget(self.annotation_label)
+        self.annotation_label.setWordWrap(True)
+        detail_layout.addWidget(self.annotation_label)
+        layout.addWidget(self.details_panel)
+        self.details_panel.hide()
+        self.details_toggle.toggled.connect(self.toggle_details)
         self.completion_label = QLabel("")
         self.completion_label.setWordWrap(True)
         layout.addWidget(self.completion_label)
@@ -449,14 +624,22 @@ class Console(QMainWindow):
         self.refresh_records_button.clicked.connect(self.refresh_list)
         records_bar.addWidget(self.refresh_records_button)
         layout.addLayout(records_bar)
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(("编号", "类型", "技能", "任务", "语言指令", "结果", "录制时长", "开始时间", "路径"))
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table = QTableWidget(0, 10)
+        self.table.setHorizontalHeaderLabels(("编号", "类型", "技能", "任务", "语言指令", "结果",
+                                              "录制时长", "开始时间", "数据审核", "路径"))
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        for column in (0, 1, 2, 5, 6, 7, 8):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.setWordWrap(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        layout.addWidget(self.table, 2)
+        layout.addWidget(self.table, 1)
 
         self.start.clicked.connect(self.start_recording)
         self.stop.clicked.connect(lambda: self.action("stop"))
+        self.finish_task.clicked.connect(self.finish_task_recording)
         self.save.clicked.connect(self.save_recording)
         self.discard.clicked.connect(self.discard_recording)
         self.outcome.currentIndexChanged.connect(self.update_buttons)
@@ -466,7 +649,9 @@ class Console(QMainWindow):
         self.calibration.textChanged.connect(self.update_contract)
         self.data_convention.textChanged.connect(self.update_contract)
         self.mark_start.clicked.connect(self.mark_next_skill)
-        self.mark_complete.clicked.connect(lambda: self.mark_annotation("skill_complete", self.active_skill))
+        self.mark_complete.clicked.connect(lambda: self.mark_annotation(
+            "task_complete" if self.active_mode == "task" else "skill_complete",
+            "success" if self.active_mode == "task" else self.active_skill))
         self.mark_success.clicked.connect(self.mark_skill_success)
         self.mark_failure.clicked.connect(self.mark_skill_failure)
         self.mark_exception.clicked.connect(lambda: self.mark_annotation("recovery_trigger", "异常：" + (self.trigger_reason.text().strip() or "人工触发")))
@@ -499,6 +684,10 @@ class Console(QMainWindow):
         self.list_timer.start(5000)
         QTimer.singleShot(0, self.refresh)
         QTimer.singleShot(0, self.refresh_list)
+
+    def toggle_details(self, checked):
+        self.details_panel.setVisible(checked)
+        self.details_toggle.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
 
     def submit(self, key, request):
         if not self._closing and key not in self.pending:
@@ -541,10 +730,11 @@ class Console(QMainWindow):
     def update_contract(self):
         skill_mode = self.mode.currentData() == "skill"
         bimanual = self.skill.currentData() in SKILLS[1:]
-        for widget in (self.skill, self.calibration, self.data_convention):
-            widget.setEnabled(skill_mode and self.state == "idle")
+        self.skill.setEnabled(skill_mode and self.state == "idle")
+        for widget in (self.calibration, self.data_convention):
+            widget.setEnabled(self.state == "idle")
         self.arm_mode.setEnabled(skill_mode and not bimanual and self.state == "idle")
-        if bimanual and skill_mode:
+        if not skill_mode or bimanual:
             self.arm_mode.setCurrentIndex(2)
         elif self.arm_mode.currentData() == "BIMANUAL":
             self.arm_mode.setCurrentIndex(0)
@@ -571,6 +761,17 @@ class Console(QMainWindow):
     def mark_next_skill(self):
         done = [row for row in self.annotations if row.get("kind") == "skill_complete"]
         if len(done) < len(SKILLS): self.mark_annotation("skill_start", SKILLS[len(done)])
+
+    def finish_task_recording(self):
+        try:
+            request = annotation_request({"kind": "task_complete", "value": "success",
+                                          "camera_index": self.camera_ref.currentData()}, self.cameras)
+            if "source_topic" not in request:
+                raise ValueError("请等待在线顶部彩色相机画面")
+        except ValueError as exc:
+            self.message.setText(str(exc)); return
+        request.pop("action")
+        self.action("complete_and_stop", **request)
 
     def mark_skill_success(self):
         if self.state == "stopped" and self.active_mode == "skill":
@@ -627,7 +828,7 @@ class Console(QMainWindow):
                 if self.camera_ref.currentData() is None:
                     raise ValueError("请选择当前彩色相机画面")
                 body["skill_result"] = "success"
-            if kind == "skill_complete" and self.state == "stopped":
+            if kind in ("skill_complete", "task_complete") and self.state == "stopped":
                 if self.camera_ref.currentData() is None or not self.review_offset.text().strip():
                     raise ValueError("请选择相机并填写录制开始后的完成时刻（秒）")
                 try:
@@ -667,12 +868,14 @@ class Console(QMainWindow):
         editable = not busy and self.state == "idle"
         for widget in (self.mode, self.task, self.instruction, self.duration, self.perturbation):
             widget.setEnabled(editable)
-        for widget in (self.skill, self.calibration, self.data_convention):
-            widget.setEnabled(editable and self.mode.currentData() == "skill")
+        self.skill.setEnabled(editable and self.mode.currentData() == "skill")
+        for widget in (self.calibration, self.data_convention):
+            widget.setEnabled(editable)
         self.arm_mode.setEnabled(editable and self.mode.currentData() == "skill"
                                  and self.skill.currentData() not in SKILLS[1:])
         self.start.setEnabled(not busy and self.state == "idle")
         self.stop.setEnabled(not busy and self.state == "recording")
+        self.finish_task.setEnabled(not busy and self.state == "recording" and self.active_mode == "task")
         success_issue = (self.success_completion_issue() if self.state == "stopped"
                          and self.active_mode == "skill" else None)
         success_selected = self.outcome.currentIndex() == 1
@@ -683,21 +886,24 @@ class Console(QMainWindow):
             self.completion_label.setText("原子技能完成帧：" + detail + suffix)
         else:
             self.completion_label.setText("")
+        self.completion_label.setVisible(bool(self.completion_label.text()))
         self.discard.setEnabled(not busy and self.state in ("recording", "stopped", "failed", "interrupted"))
         recording = not busy and self.state == "recording"
         mode = self.active_mode if self.state in ("recording", "stopped") else self.mode.currentData()
         self.mark_start.setEnabled(recording and mode == "task"
                                    and not self.active_skill and len([a for a in self.annotations if a.get("kind") == "skill_complete"]) < len(SKILLS))
         skill_review = not busy and self.state == "stopped" and mode == "skill"
-        completed = any(a.get("kind") == "skill_complete" for a in self.annotations)
-        self.mark_complete.setEnabled(skill_review and not completed)
+        task_review = not busy and self.state == "stopped" and mode == "task"
+        completed = any(a.get("kind") == ("task_complete" if mode == "task" else "skill_complete")
+                        for a in self.annotations)
+        self.mark_complete.setEnabled((skill_review or task_review) and not completed)
         self.mark_candidate.setEnabled(
             skill_review and (completed or (bool(self.last_metadata.get("auto_completion_candidate"))
                 and self.completion_preview is not None and self.completion_preview['key'] ==
                 completion_preview_key(self.last_metadata))))
         self.mark_candidate.setText("重新校验已确认帧" if completed else "确认候选完成帧")
-        self.review_offset.setEnabled(skill_review)
-        self.camera_ref.setEnabled(recording or skill_review)
+        self.review_offset.setEnabled(skill_review or task_review)
+        self.camera_ref.setEnabled(recording or skill_review or task_review)
         self.mark_success.setEnabled((recording and bool(self.active_skill)) or skill_review)
         self.mark_failure.setEnabled((recording and mode == "task") or skill_review)
         for widget in (self.mark_exception, self.mark_recovery):
@@ -707,6 +913,7 @@ class Console(QMainWindow):
         self.mark_hold.setEnabled(recording and bool(self.active_skill))
 
     def check_futures(self):
+        self.poll_audits()
         for key, future in list(self.pending.items()):
             if not future.done():
                 continue
@@ -721,6 +928,11 @@ class Console(QMainWindow):
                     self.annotations = meta.get("annotations") or []
                     self.hold_segments = meta.get("hold_segments") or []
                     self.last_metadata = meta
+                    sync_text, sync_tooltip = camera_sync_status(meta)
+                    self.camera_sync_label.setText(sync_text)
+                    self.camera_sync_label.setToolTip(sync_tooltip)
+                    sync_warning = (meta.get('camera_sync_monitor') or {}).get('status') == 'warning'
+                    self.camera_sync_label.setStyleSheet('color: #a52121' if sync_warning else '')
                     preview_key = completion_preview_key(meta) if self.state == 'stopped' else None
                     if (preview_key and preview_key != self.completion_preview_requested
                             and 'completion_preview' not in self.pending):
@@ -731,9 +943,8 @@ class Console(QMainWindow):
                     if self.outcome.currentIndex() == 0 and recorded_outcomes:
                         self.outcome.setCurrentIndex({"success": 1, "failure": 2}.get(recorded_outcomes[-1], 0))
                     if (meta.get("mode") == "task" and self.outcome.currentIndex() == 0
-                            and len([item for item in self.annotations
-                                     if item.get("kind") == "skill_complete"
-                                     and item.get("skill_result") == "success"]) == len(SKILLS)
+                            and meta.get("stop_reason") != "duration_limit"
+                            and any(item.get("kind") == "task_complete" for item in self.annotations)
                             and not any(item.get("kind") == "outcome" and item.get("value") == "failure"
                                         for item in self.annotations)):
                         self.outcome.setCurrentIndex(1)
@@ -788,6 +999,8 @@ class Console(QMainWindow):
                 else:
                     if result.get("state") == "saved":
                         self.message.setText(f"已保存至 {result['path']}")
+                        if (self.last_metadata.get('camera_sync_monitor') or {}).get('status') == 'warning':
+                            self.message.setText('已保存；RGB 同步曾出现异常，请审核完整任务数据')
                     elif (result.get("annotation", {}).get("kind") == "skill_complete"
                           and self.active_mode == "skill" and self.state == "recording"):
                         self.message.setText("已记录原子技能完成时刻；请停止录制，等待完成帧核验")
@@ -824,9 +1037,89 @@ class Console(QMainWindow):
             duration = episode.get("recorded_duration_sec")
             values = (episode.get("episode_number"), episode.get("mode"), episode.get("skill"), episode.get("task"),
                       episode.get("language_instruction"), outcome,
-                      f"{duration:.1f} 秒" if duration is not None else "", when, episode.get("path"))
+                      f"{duration:.1f} 秒" if duration is not None else "", when)
             for column, value in enumerate(values):
-                self.table.setItem(row, column, QTableWidgetItem(str(value or "")))
+                item = QTableWidgetItem(str(value or ""))
+                item.setToolTip(item.text())
+                self.table.setItem(row, column, item)
+            item = QTableWidgetItem(str(episode.get("path") or ""))
+            item.setToolTip(item.text())
+            self.table.setItem(row, 9, item)
+            self._show_audit_cell(row, episode.get("path"))
+
+    def _show_audit_cell(self, row, path):
+        button = QPushButton()
+        button.clicked.connect(lambda _checked=False, value=path: self.show_audit_result(value))
+        self.table.setCellWidget(row, 8, button)
+        self._render_audit_button(button, path)
+
+    def _render_audit_button(self, button, path):
+        if not path:
+            button.setText("")
+            button.setEnabled(False)
+            return
+        if path in self.audit_pending:
+            button.setText("审核中…")
+            button.setEnabled(False)
+            button.setStyleSheet("")
+            button.setToolTip("正在离线读取 bag、CAN 向量和抽样图像")
+            return
+        report = self.audit_results.get(path)
+        if report is None:
+            button.setText("审核")
+            button.setEnabled(True)
+            button.setStyleSheet("")
+            button.setToolTip("点击离线检查本条 Episode 是否满足 π0.5 / ACT 数据要求；不修改录制数据")
+            return
+        button.setText("审核结果")
+        button.setEnabled(True)
+        button.setStyleSheet(f"color: white; background: {AUDIT_COLORS.get(report['verdict'], '')}")
+        button.setToolTip(f"{report['verdict_text']}；点击查看审核详情")
+
+    def show_audit_result(self, path):
+        if self._closing or not path or path in self.audit_pending:
+            return
+        report = self.audit_results.get(path)
+        if report is None:
+            self.start_audit(path)
+            return
+        dialog = AuditResultDialog(path, report, self)
+        result = dialog.exec_()
+        dialog.deleteLater()
+        if result == QDialog.Accepted:
+            self.start_audit(path)
+
+    def _refresh_audit_cells(self):
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 9)
+            button = self.table.cellWidget(row, 8)
+            if item is not None and isinstance(button, QPushButton):
+                self._render_audit_button(button, item.text())
+
+    def start_audit(self, path):
+        if self._closing or not path or path in self.audit_pending:
+            return
+        self.audit_pending[path] = self.audit_pool.submit(
+            audit_saved_episode, Path(path), self.gripper_calibration_path, self.camera_profile_path)
+        self.message.setText(f"正在离线审核 {Path(path).name}…")
+        self._refresh_audit_cells()
+
+    def poll_audits(self):
+        finished = False
+        for path, future in list(self.audit_pending.items()):
+            if not future.done():
+                continue
+            del self.audit_pending[path]
+            try:
+                report = future.result()
+            except Exception as error:  # noqa: BLE001 - a UI timer must not crash on audit bugs
+                report = failure_report(path, error)
+            self.audit_results[path] = report
+            name = Path(path).name
+            self.message.setText(f"{name} 审核完成，请点击“审核结果”查看详情")
+            finished = True
+        if finished:
+            self._refresh_audit_cells()
 
     def draw_frames(self):
         now = time.monotonic()
@@ -841,8 +1134,7 @@ class Console(QMainWindow):
                         and self.cameras.topics[index] == preview['key'][1]):
                     size_key = (index, images[index].width(), images[index].height())
                     if preview.get('drawn_size') != size_key:
-                        images[index].setPixmap(preview['pixmap'].scaled(images[index].size(),
-                            Qt.KeepAspectRatio, Qt.FastTransformation))
+                        images[index].setPixmap(preview['pixmap'])
                         preview['drawn_size'] = size_key
                     labels[index].setText(f"{CAMERA_NAMES[index]}：已录制完成画面 · "
                                           f"Header 时刻 {preview['offset_sec']:.3f} s")
@@ -857,8 +1149,7 @@ class Console(QMainWindow):
                             rgb = job.result()
                             pixmap = QPixmap.fromImage(QImage(rgb.data, rgb.shape[1], rgb.shape[0],
                                                               rgb.strides[0], QImage.Format_RGB888))
-                            images[index].setPixmap(pixmap.scaled(images[index].size(),
-                                                                  Qt.KeepAspectRatio, Qt.FastTransformation))
+                            images[index].setPixmap(pixmap)
                         except (ValueError, cv2.error) as exc:
                             labels[index].setText(f"{CAMERA_NAMES[index]}：{exc}")
                     if (sequence != self.last_sequence[kind][index] and message is not None
@@ -874,14 +1165,13 @@ class Console(QMainWindow):
                         labels[index].setText(f"{CAMERA_NAMES[index]}深度：{reason} · 最后帧龄 {now-received_at:.1f} s")
                     elif not received_at:
                         reason = "话题无发布者" if not self.cameras.node.count_publishers(self.cameras.depth_topics[index]) else "等待第一帧"
-                        labels[index].setText(f"{CAMERA_NAMES[index]}深度：{reason} · {self.cameras.depth_topics[index]}")
+                        labels[index].setText(f"深度：{reason}")
                     continue
                 if sequence != self.last_sequence[kind][index] and message is not None:
                     self.last_sequence[kind][index] = sequence
                     try:
                         pixmap = to_pixmap(message)
-                        images[index].setPixmap(pixmap.scaled(images[index].size(),
-                                                              Qt.KeepAspectRatio, Qt.FastTransformation))
+                        images[index].setPixmap(pixmap)
                         self.rendered[index] += 1
                         samples = self.display_latency_samples[index]
                         samples.append((now - received_at) * 1000)
@@ -893,7 +1183,7 @@ class Console(QMainWindow):
                     labels[index].setText(f"{CAMERA_NAMES[index]}彩色：{reason} · 最后帧龄 {now-received_at:.1f} s")
                 elif not received_at:
                     reason = "话题无发布者" if not self.cameras.node.count_publishers(self.cameras.topics[index]) else "等待第一帧"
-                    labels[index].setText(f"{CAMERA_NAMES[index]}彩色：{reason} · {self.cameras.topics[index]}")
+                    labels[index].setText(reason)
         if now - self.fps_at >= 1:
             interval = now - self.fps_at
             self.display_fps = [round(count / interval, 1) for count in self.rendered]
@@ -905,7 +1195,7 @@ class Console(QMainWindow):
                         age_ms = round((now - received_at) * 1000)
                         if kind == 0:
                             self.camera_labels[index].setText(
-                                f"彩色：预览 {self.display_fps[index]:.1f} fps · 接收帧龄 {age_ms} ms · {self.cameras.topics[index]}")
+                                f"{self.display_fps[index]:.1f} fps · 帧龄 {age_ms} ms")
                         else:
                             self.depth_labels[index].setText(f"深度：接收帧龄 {age_ms} ms · {self.cameras.depth_topics[index]}")
             for arm, row in self.cameras.joint_snapshot().items():
@@ -923,6 +1213,7 @@ class Console(QMainWindow):
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.catalog_pool.shutdown(wait=False, cancel_futures=True)
         self.depth_pool.shutdown(wait=False, cancel_futures=True)
+        self.audit_pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
 
@@ -932,6 +1223,11 @@ def main():
     args = parser.parse_args()
     with open(args.config, encoding="utf-8") as stream:
         config = json.load(stream)
+    if not any(os.environ.get(key) for key in
+               ('FASTRTPS_DEFAULT_PROFILES_FILE', 'FASTDDS_DEFAULT_PROFILES_FILE')):
+        profile = str(Path(__file__).resolve().parents[2] / 'config/collection_fastdds.xml')
+        os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'] = profile
+        os.environ['FASTDDS_DEFAULT_PROFILES_FILE'] = profile
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     app = QApplication(sys.argv[:1])
     cameras = Cameras(config)
@@ -945,7 +1241,7 @@ def main():
     thread = threading.Thread(target=spin, daemon=True)
     thread.start()
     window = Console(config, cameras)
-    window.show()
+    window.showMaximized()
     try:
         return app.exec_()
     finally:

@@ -44,8 +44,9 @@ def audited_dataset(root):
         skill, group_id, task_text = "pick_and_place_banana_in_box", f"scene-{index}", f"合成示教 {index}"
         write_json(source / "episode.json", {
             "schema_version": 2, "mode": "skill", "state": "saved", "outcome": "success",
-            "episode_id": identifier, "skill": skill, "task": task_text,
+            "episode_id": identifier, "skill": skill, "task": f"合成任务名 {index}",
             "task_metadata": {"arm_mode": "LEFT", "time_domain": "unix_ns",
+                "language_instruction": task_text,
                 "action_space": "absolute_joint_position_7", "action_provenance": "human_demonstration",
                 "calibration_version": "verified-camera-v1", "data_convention_version": "raw-units-v1",
                 "training_eligibility": {"eligible": False, "status": "pending_independent_evidence_and_audit"},
@@ -111,6 +112,22 @@ class NormalizationGateTest(unittest.TestCase):
             self.assertNotIn("normalization_version", json.loads(path.read_text())["task_metadata"])
         test_ids = {row["episode_id"] for row in self.episodes if row["split"] == "test"}
         self.assertFalse(test_ids & {row["episode_id"] for row in result["train_episodes"]})
+
+    def test_task_name_cannot_replace_missing_language_instruction(self):
+        source = Path(self.episodes[0]["source"])
+        path = source / "episode.json"
+        meta = json.loads(path.read_text())
+        meta["task"] = self.episodes[0]["task_text"]
+        meta["task_metadata"].pop("language_instruction")
+        write_json(path, meta)
+        manifest_path = self.root / "conversion_manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["episodes"][0]["source_sha256"] = episode_source_digest(source)
+        write_json(manifest_path, manifest)
+        proof = copy.deepcopy(self.proof)
+        proof["conversion_manifest_sha256"] = digest(manifest_path)
+        with self.assertRaisesRegex(ValueError, "language_instruction"):
+            self.check(proof, require_normalization=False)
 
     def test_sources_without_statistics_pass_only_preparation_gate(self):
         proof = {key: value for key, value in self.proof.items() if not key.startswith("normalization")}
@@ -251,7 +268,7 @@ class NormalizationGateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checkpoint 绑定"):
             load_validated_policy(self.root, checkpoint, record_path, evaluation_path)
 
-    def run_stage(self, prepare):
+    def run_stage(self, prepare, finetune_mode="full"):
         temporary = tempfile.TemporaryDirectory(prefix="piper-norm-stage-")
         self.addCleanup(temporary.cleanup)
         work = Path(temporary.name) / "work"
@@ -268,6 +285,7 @@ class NormalizationGateTest(unittest.TestCase):
                 "--work-dir", str(work), "--lerobot-v3-site-packages", str(self.root / "site-packages")]
         argv += (["--prepare-normalization", "--normalization-version", "prepared-statistics-v2"]
                  if prepare else ["--train"])
+        argv += ["--finetune-mode", finetune_mode]
         if prepare:
             source_proof = {key: value for key, value in self.proof.items() if not key.startswith("normalization")}
             source_proof["status"] = "verified_for_piper_pi05_source_data"
@@ -300,7 +318,8 @@ class NormalizationGateTest(unittest.TestCase):
             errors = stack.enter_context(redirect_stderr(io.StringIO()))
             code = main()
         self.assertEqual(code, 0, errors.getvalue())
-        self.assertEqual(config_mock.call_args.args[4], 1 if prepare else 8)
+        self.assertEqual(config_mock.call_args.args[4], 1 if prepare else 32 if finetune_mode == "lora" else 8)
+        self.assertEqual(config_mock.call_args.kwargs["finetune_mode"], finetune_mode)
         return work, calls, json.loads(output.getvalue())
 
     def test_prepare_only_reads_train_and_does_not_grant_training(self):
@@ -320,6 +339,13 @@ class NormalizationGateTest(unittest.TestCase):
         self.assertEqual(record["status"], "trained_unvalidated")
         self.assertTrue((work / "training_record.json").is_file())
         verify_checkpoint_normalization(Path(record["checkpoint_dir"]), record)
+
+    def test_lora_mode_reaches_training_and_is_recorded(self):
+        work, calls, record = self.run_stage(prepare=False, finetune_mode="lora")
+        self.assertEqual(calls, ["train.py"])
+        self.assertEqual(record["finetune_mode"], "lora")
+        self.assertEqual(record["batch_size"], 32)
+        self.assertEqual(record["steps"], 2000)
 
 
 if __name__ == "__main__":

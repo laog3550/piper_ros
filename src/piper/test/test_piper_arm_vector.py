@@ -96,3 +96,27 @@ def test_wrong_source_and_older_frame_cannot_replace_valid_values():
     before = assembler.snapshot(BASE_NS + 6_000_000)
     assert not assembler.add(message('right', 'master_target', 0, BASE_NS, 9000))
     assert assembler.snapshot(BASE_NS + 6_000_000) == before
+
+
+def test_coherent_publication_holds_last_complete_cycle_and_expires():
+    assembler = ArmVectorAssembler('left', 'slave_feedback', max_skew_ns=2_000_000,
+                                   coherent_only=True)
+    for i in range(4):
+        assembler.add(message('left', 'slave_feedback', i, BASE_NS + i * 100_000, 1000))
+    first = assembler.snapshot(BASE_NS + 400_000)
+    assert first['valid']
+    # The timer fires between CAN frames of the next 5 ms cycle.
+    assembler.add(message('left', 'slave_feedback', 0, BASE_NS + 5_000_000, 2000))
+    assert assembler.snapshot(BASE_NS + 5_100_000) == first
+    for i in range(1, 4):
+        assembler.add(message('left', 'slave_feedback', i, BASE_NS + 5_000_000 + i * 100_000, 2000))
+    second = assembler.snapshot(BASE_NS + 5_400_000)
+    assert second['valid'] and second['stamp_ns'] == BASE_NS + 5_300_000
+    assert second['position'] != first['position']
+    # Losing a member never produces a fabricated complete cycle.
+    for i in range(3):
+        assembler.add(message('left', 'slave_feedback', i, BASE_NS + 10_000_000 + i * 100_000, 3000))
+    assert assembler.snapshot(BASE_NS + 10_400_000) == second
+    expired = assembler.snapshot(BASE_NS + 110_000_000)
+    assert not expired['valid'] and all(expired['stale'])
+    assert expired['source_stamps_ns'] == second['source_stamps_ns']

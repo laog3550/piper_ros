@@ -63,3 +63,22 @@ def test_repeated_or_invalid_feedback_cannot_establish_readiness():
     monitor = StartupReadiness([VECTOR], invalid);feed(monitor)
     assert monitor.observations[VECTOR]['count'] == 0
     assert monitor.observations[VECTOR]['error'] == '反馈无效'
+
+
+def test_fresh_individual_cameras_do_not_bypass_rgb_sync_gate(tmp_path):
+    left = '/camera_wrist_left/color/image_raw'
+    monitor = StartupReadiness([IMAGE, left], camera_topics=[IMAGE, left],
+                               camera_sync_startup_sec=.5)
+    monitor.persisted = {IMAGE: {}, left: {}}
+    for i in range(30):
+        now = BASE + i * 100_000_000
+        monitor.observe(IMAGE, cdr(now - 90_000_000), wall_ns=now, monotonic_ns=now)
+        monitor.observe(left, cdr(now - 40_000_000), wall_ns=now, monotonic_ns=now)
+        assert not monitor.ready(tmp_path, wall_ns=now, monotonic_ns=now)
+    assert 'RGB 同步未就绪' in monitor.last_error
+    for i in range(30, 50):
+        now = BASE + i * 100_000_000
+        for topic in (IMAGE, left):
+            monitor.observe(topic, cdr(now - 10_000_000), wall_ns=now, monotonic_ns=now)
+        ready = monitor.ready(tmp_path, wall_ns=now, monotonic_ns=now)
+    assert ready

@@ -58,6 +58,23 @@ class PiperAdapterTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             PiperOutputs()({"actions": np.zeros((15, 32))})
 
+    def test_raw_signed_gripper_roundtrip_without_offset_or_clipping(self):
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        state = np.array([0, 0, 0, 0, 0, -0.5, -0.0018], dtype=np.float32)
+        actions = np.tile(state, (16, 1))
+        actions[-1, 6] = 0.105
+        result = PiperInputs(gripper_space="raw")({
+            "images": {"top_rgb": image, "wrist_rgb": image},
+            "state": state, "actions": actions, "prompt": "抓取香蕉"})
+        np.testing.assert_array_equal(result["state"], state)
+        np.testing.assert_array_equal(result["actions"], actions)
+        padded = np.zeros((16, 32), dtype=np.float32)
+        padded[:, :7] = actions
+        np.testing.assert_array_equal(PiperOutputs(gripper_space="raw")({"actions": padded})["actions"], actions)
+        padded[0, 6] = np.nan
+        with self.assertRaises(ValueError):
+            PiperOutputs(gripper_space="raw")({"actions": padded})
+
     def test_real_data_gate_rejects_missing_manifest(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -86,6 +103,28 @@ class PiperAdapterTest(unittest.TestCase):
             proof["gripper_mapping_verified"] = False
             proof_path.write_text(json.dumps(proof), encoding="utf-8")
             with self.assertRaises(ValueError):
+                check_dataset(root, proof_path, audit_path)
+
+    def test_raw_space_requires_matching_evidence_and_new_normalization(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            from test_piper_normalization_gate import audited_dataset
+            proof, _ = audited_dataset(root)
+            manifest_path = root / "conversion_manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest.update(gripper_space="raw", gripper_calibration_applied=False,
+                            gripper_values_clipped=False)
+            manifest_path.write_text(json.dumps(manifest))
+            proof["conversion_manifest_sha256"] = digest(manifest_path)
+            proof_path, audit_path = root / "evidence.json", root / "audit.json"
+            proof_path.write_text(json.dumps(proof))
+            with self.assertRaisesRegex(ValueError, "夹爪数值空间"):
+                check_dataset(root, proof_path, audit_path, require_normalization=False)
+            proof["gripper_space"] = "raw"
+            proof_path.write_text(json.dumps(proof))
+            evidence = check_dataset(root, proof_path, audit_path, require_normalization=False)
+            self.assertEqual(evidence["gripper_space"], "raw")
+            with self.assertRaisesRegex(ValueError, "归一化统计未绑定"):
                 check_dataset(root, proof_path, audit_path)
 
 
