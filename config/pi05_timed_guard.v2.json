@@ -1,0 +1,11 @@
+{
+  "schema_version": "piper_timed_guard/2",
+  "说明": "10 秒实机测试的适度放宽配置。小幅越界预测先投影回驱动读回限位；速度和总偏移在整次测试内持续限幅。",
+  "joint_velocity_deg_s": 6.0,
+  "joint_excursion_deg": 10.0,
+  "gripper_velocity_mm_s": 5.0,
+  "gripper_excursion_mm": 5.0,
+  "projection_margin_deg": 3.0,
+  "state_deviation_deg": 3.0,
+  "依据": "/home/mips/piper_ros/.offline/real9999/gate_review_20261127/dataset_motion_statistics.json"
+}

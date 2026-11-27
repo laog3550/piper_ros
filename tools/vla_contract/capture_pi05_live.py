@@ -52,7 +52,11 @@ def main():
     from piper_msgs.msg import PiperArmVector
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir',type=Path,required=True)
+    parser.add_argument('--stream-seconds',type=float,default=0,help='持续只读采集秒数；0 表示仅采集一次')
+    parser.add_argument('--stream-period-ms',type=float,default=100)
     args = parser.parse_args()
+    if not np.isfinite(args.stream_seconds) or args.stream_seconds<0 or not 50<=args.stream_period_ms<=1000:
+        parser.error('持续采集须为非负有限秒数，采集周期为 50～1000 ms')
     output = args.output_dir.resolve()
     if not output.is_relative_to(ROOT) or 'tjp' in str(output):
         raise ValueError('输出必须位于 piper_ros 内')
@@ -64,6 +68,17 @@ def main():
     rclpy.init()
     node = Node('pi05_real_live_capture',enable_rosout=False,start_parameter_services=False)
     subscriptions = []
+    def verify_publishers(attempts=20,delay=.05):
+        """启动发现可能短暂不完整；重试到每路恰好一个固定发布者，失败时报告实际身份。"""
+        expected={role:profile['cameras'][role]['node'] for role in ROLES}
+        seen={}
+        for _ in range(attempts):
+            seen={role:[e.node_namespace.rstrip('/')+'/'+e.node_name
+                       for e in node.get_publishers_info_by_topic(profile['cameras'][role]['rgb_topic'])]
+                  for role in ROLES}
+            if all(seen[role]==[expected[role]] for role in ROLES):return expected
+            time.sleep(delay)
+        raise ValueError('RGB 发布者身份不符：每路需要恰好一个固定节点，实际 '+json.dumps(seen,ensure_ascii=False))
     def image_callback(role,msg):
         received[role]+=1
         try:
@@ -119,53 +134,70 @@ def main():
             subscriptions.append(node.create_subscription(CameraInfo,camera['info_topic'],lambda msg,r=role:info_callback(r,msg),qos_profile_sensor_data))
         for arm in ('left','right'):
             subscriptions.append(node.create_subscription(PiperArmVector,f'/piper_vector/{arm}/slave_feedback',lambda msg,a=arm:state_callback(a,msg),qos_profile_sensor_data))
-        deadline = time.monotonic()+25
-        while time.monotonic()<deadline:
-            rclpy.spin_once(node,timeout_sec=0.005)
-            if any(not buffers[key] for key in buffers) or len(infos)!=3:
-                continue
-            now = time.time_ns()
-            indexes = {r:[v[0] for v in buffers[r]] for r in ROLES}
-            for reference,indices,rgb_stamps in causal_rgb_candidates(indexes,ROLES,now,AGE_NS):
-                chosen = {r:buffers[r][indices[r]] for r in ROLES}
-                all_times = list(rgb_stamps.values())
-                for arm in ('left','right'):
-                    index = bisect_right([v[0] for v in buffers[arm]],reference)-1
-                    if index<0:
-                        break
-                    chosen[arm] = buffers[arm][index]
-                    all_times.extend(chosen[arm][2]['source_can_stamps_ns'])
-                else:
-                    if max(all_times)-min(all_times)<=SKEW_NS and 0<=now-min(all_times)<=AGE_NS:
-                        selected = reference,chosen,all_times
-                        break
-            if selected:
-                break
-        if not selected:
-            raise RuntimeError('未收到新鲜同步输入：'+json.dumps({'received':received,'rejected':rejected,'buffers':{k:len(v) for k,v in buffers.items()}},ensure_ascii=False))
-        publishers = {}
-        for role in ROLES:
-            camera = profile['cameras'][role]
-            endpoints = node.get_publishers_info_by_topic(camera['rgb_topic'])
-            if len(endpoints)!=1 or endpoints[0].node_namespace.rstrip('/')+'/'+endpoints[0].node_name!=camera['node']:
-                raise ValueError(f'{role} RGB 发布者身份不符')
-            publishers[role] = camera['node']
-        reference,chosen,all_times = selected
-        state = np.concatenate([chosen[arm][1] for arm in ('left','right')])
-        saved = time.time_ns()
-        arrays = {'state':state,'prompt':np.asarray(PROMPT),**{r+'_rgb':chosen[r][1] for r in ROLES}}
-        with (output/'observation.npz').open('xb') as stream:
-            np.savez(stream,**arrays)
-        report = {'status':'captured','reference_timestamp_ns':reference,'captured_at_ns':saved,
-                  'sources':{r:v[2] for r,v in chosen.items()},'camera_info':infos,
-                  'oldest_source_timestamp_ns':min(all_times),'source_skew_ms':(max(all_times)-min(all_times))/1e6,
-                  'oldest_source_age_ms':(saved-min(all_times))/1e6,'state':state.tolist(),'publishers':publishers,
-                  'verification_scope':'仓库内固定相机参数及在线发布者核对；未读取仓库外历史验收记录',
-                  'robot_commands':0,'control_publishers':0,'received':dict(received),'rejected':dict(rejected)}
-        temporary = output/'capture.tmp.json'
-        temporary.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
-        temporary.replace(output/'capture.json')
-        print(json.dumps({'output_dir':str(output),'source_skew_ms':report['source_skew_ms'],'age_ms':report['oldest_source_age_ms']},ensure_ascii=False),flush=True)
+        stream_end=time.monotonic()+args.stream_seconds
+        sequence=0
+        publishers=None;publisher_check_at=0
+        while True:
+            selected=None
+            deadline = min(time.monotonic()+25,stream_end) if args.stream_seconds else time.monotonic()+25
+            while time.monotonic()<deadline:
+                rclpy.spin_once(node,timeout_sec=0.005)
+                if any(not buffers[key] for key in buffers) or len(infos)!=3:
+                    continue
+                now = time.time_ns()
+                indexes = {r:[v[0] for v in buffers[r]] for r in ROLES}
+                for reference,indices,rgb_stamps in causal_rgb_candidates(indexes,ROLES,now,AGE_NS):
+                    chosen = {r:buffers[r][indices[r]] for r in ROLES}
+                    all_times = list(rgb_stamps.values())
+                    for arm in ('left','right'):
+                        index = bisect_right([v[0] for v in buffers[arm]],reference)-1
+                        if index<0:
+                            break
+                        chosen[arm] = buffers[arm][index]
+                        all_times.extend(chosen[arm][2]['source_can_stamps_ns'])
+                    else:
+                        if max(all_times)-min(all_times)<=SKEW_NS and 0<=now-min(all_times)<=AGE_NS:
+                            selected = reference,chosen,all_times
+                            break
+                if selected:
+                    break
+            if not selected:
+                raise RuntimeError('未收到新鲜同步输入：'+json.dumps({'received':received,'rejected':rejected,'buffers':{k:len(v) for k,v in buffers.items()}},ensure_ascii=False))
+            if publishers is None or time.time_ns()-publisher_check_at>=5_000_000_000:
+                publishers=verify_publishers()
+                publisher_check_at=time.time_ns()
+            reference,chosen,all_times = selected
+            state = np.concatenate([chosen[arm][1] for arm in ('left','right')])
+            saved = time.time_ns()
+            captured_monotonic_ns=time.monotonic_ns()
+            reference_monotonic_ns=captured_monotonic_ns-(saved-reference)
+            oldest_source_monotonic_ns=captured_monotonic_ns-(saved-min(all_times))
+            arrays = {'state':state,'prompt':np.asarray(PROMPT),**{r+'_rgb':chosen[r][1] for r in ROLES}}
+            target=output if not args.stream_seconds else output/f'frame_{sequence:06d}'
+            if args.stream_seconds:target.mkdir()
+            with (target/'observation.npz').open('xb') as stream:
+                np.savez(stream,**arrays)
+            report = {'status':'captured','reference_timestamp_ns':reference,'captured_at_ns':saved,
+                      'reference_monotonic_ns':reference_monotonic_ns,'captured_monotonic_ns':captured_monotonic_ns,
+                      'oldest_source_monotonic_ns':oldest_source_monotonic_ns,
+                      'sources':{r:v[2] for r,v in chosen.items()},'camera_info':infos,
+                      'oldest_source_timestamp_ns':min(all_times),'source_skew_ms':(max(all_times)-min(all_times))/1e6,
+                      'oldest_source_age_ms':(saved-min(all_times))/1e6,'state':state.tolist(),'publishers':publishers,
+                      'verification_scope':'仓库内固定相机参数及在线发布者核对；未读取仓库外历史验收记录',
+                      'robot_commands':0,'control_publishers':0,'received':dict(received),'rejected':dict(rejected)}
+            temporary = target/'capture.tmp.json'
+            temporary.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
+            temporary.replace(target/'capture.json')
+            print(json.dumps({'output_dir':str(target),'source_skew_ms':report['source_skew_ms'],'age_ms':report['oldest_source_age_ms']},ensure_ascii=False),flush=True)
+            if not args.stream_seconds:break
+            pointer={'sequence':sequence,'directory':str(target),'capture_at_ns':saved,
+                     'observation_sha256':hashlib.sha256((target/'observation.npz').read_bytes()).hexdigest()}
+            temporary=output/'latest.tmp.json'
+            temporary.write_text(json.dumps(pointer,ensure_ascii=False)+'\n');temporary.replace(output/'latest.json')
+            sequence+=1
+            until=time.monotonic()+args.stream_period_ms/1000
+            while time.monotonic()<min(until,stream_end):rclpy.spin_once(node,timeout_sec=.005)
+            if time.monotonic()>=stream_end:break
     finally:
         node.destroy_node()
         rclpy.shutdown()

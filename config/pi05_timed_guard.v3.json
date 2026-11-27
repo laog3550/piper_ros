@@ -1,0 +1,17 @@
+{
+  "schema_version": "piper_timed_guard/3",
+  "说明": "按全部有效 episode 的观测与动作统计最大速度和最大单 episode 位移；位置越界容差为最大速度乘 0.1 秒。最终目标仍受原静态限幅与驱动读回限位约束。",
+  "joint_velocity_deg_s": 260.1640445775354,
+  "gripper_velocity_mm_s": 452.0004269186754,
+  "joint_excursion_deg": 226.26800014475702,
+  "gripper_excursion_mm": 100.9000011254102,
+  "projection_margin_deg": 26.016404457753538,
+  "gripper_projection_margin_mm": 45.20004269186754,
+  "state_deviation_deg": 104.06561783101415,
+  "tracking_deviation_deg": 20.81312356620283,
+  "motion_statistics": {
+    "path": "config/pi05_dataset_motion_bounds.v1.json",
+    "sha256": "1dbda2449ee9a55fe88c57322cf73ef8224ee8873412ac813e956002a0e37568"
+  },
+  "门禁推导": "关节/夹爪投影容差使用最大速度 × 数据采样间隔；观测状态差上限使用最大关节速度 × 实际观测年龄（最多 400 ms）；跟随误差上限使用最大关节速度 × 80 ms 反馈时效窗口。速度与位移上限在跨动作块时保持连续。"
+}

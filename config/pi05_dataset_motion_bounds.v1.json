@@ -1,0 +1,324 @@
+{
+  "schema_version": "piper_motion_statistics/1",
+  "dataset_root": "/home/mips/pi05_datas/lerobot/banana_complete_bimanual_20261126_v4",
+  "说明": "分别在 train/test 的每条 episode 内，对 observation.state 与 action 求相邻连续帧绝对差除以实际时间差；不跨 episode，不去除极值。关节单位 deg/s，夹爪单位 mm/s。",
+  "splits": {
+    "train": {
+      "episodes": 28,
+      "frames": 14595,
+      "joint": {
+        "maximum_velocity": 260.1640445775354,
+        "maximum_episode_excursion": 226.26800014475702,
+        "peak": {
+          "dimension": 12,
+          "frame_indices": [
+            418,
+            419
+          ],
+          "timestamps_s": [
+            41.79999923706055,
+            41.900001525878906
+          ],
+          "dt_s": 0.10000228881835938,
+          "raw_positions": [
+            1.0077705383300781,
+            0.5536882281303406
+          ],
+          "episode_index": 25,
+          "column": "observation.state",
+          "files": [
+            "train/data/chunk-000/file-025.parquet"
+          ]
+        },
+        "velocity_by_dimension": [
+          137.63210021232777,
+          133.38946564965906,
+          135.79011293566407,
+          166.342540515073,
+          115.30012352640152,
+          119.95183667435319,
+          200.9653837642382,
+          144.6994302993544,
+          166.86935430191275,
+          202.295370447126,
+          169.82098958589947,
+          260.1640445775354
+        ]
+      },
+      "gripper": {
+        "maximum_velocity": 452.0004269186754,
+        "maximum_episode_excursion": 100.7000021636486,
+        "peak": {
+          "dimension": 6,
+          "frame_indices": [
+            44,
+            45
+          ],
+          "timestamps_s": [
+            4.400000095367432,
+            4.5
+          ],
+          "dt_s": 0.09999990463256836,
+          "raw_positions": [
+            0.011099999770522118,
+            0.056299999356269836
+          ],
+          "episode_index": 11,
+          "column": "action",
+          "files": [
+            "train/data/chunk-000/file-011.parquet"
+          ]
+        },
+        "velocity_by_dimension": [
+          452.0004269186754,
+          436.99833569565504
+        ]
+      }
+    },
+    "test": {
+      "episodes": 13,
+      "frames": 6535,
+      "joint": {
+        "maximum_velocity": 210.21516064281167,
+        "maximum_episode_excursion": 207.1130009948339,
+        "peak": {
+          "dimension": 12,
+          "frame_indices": [
+            358,
+            359
+          ],
+          "timestamps_s": [
+            35.79999923706055,
+            35.900001525878906
+          ],
+          "dt_s": 0.10000228881835938,
+          "raw_positions": [
+            0.8747764825820923,
+            1.2416795492172241
+          ],
+          "episode_index": 7,
+          "column": "action",
+          "files": [
+            "test/data/chunk-000/file-007.parquet"
+          ]
+        },
+        "velocity_by_dimension": [
+          127.83950562040853,
+          115.46063726906266,
+          138.3307686441997,
+          165.43935720133905,
+          109.5899492932244,
+          125.44192404845708,
+          176.8626950033283,
+          136.31946902273523,
+          147.67230919412603,
+          160.29244592362426,
+          123.07952225703983,
+          210.21516064281167
+        ]
+      },
+      "gripper": {
+        "maximum_velocity": 436.9993775793873,
+        "maximum_episode_excursion": 100.9000011254102,
+        "peak": {
+          "dimension": 6,
+          "frame_indices": [
+            38,
+            39
+          ],
+          "timestamps_s": [
+            3.799999952316284,
+            3.9000000953674316
+          ],
+          "dt_s": 0.10000014305114746,
+          "raw_positions": [
+            0.01769999973475933,
+            0.061400000005960464
+          ],
+          "episode_index": 6,
+          "column": "action",
+          "files": [
+            "test/data/chunk-000/file-006.parquet"
+          ]
+        },
+        "velocity_by_dimension": [
+          436.9993775793873,
+          386.99852754737356
+        ]
+      }
+    }
+  },
+  "source_files": [
+    {
+      "path": "train/data/chunk-000/file-000.parquet",
+      "sha256": "5b304bcd5ba5a482e82bde146bf6ac162694c8a6cc79df8a65c39368707f9d86"
+    },
+    {
+      "path": "train/data/chunk-000/file-001.parquet",
+      "sha256": "ce7f5d57574ad61aef45f1268ca5c87b85a9a27453472bbd0d729eb59325b4f0"
+    },
+    {
+      "path": "train/data/chunk-000/file-002.parquet",
+      "sha256": "6ea03f879c205a6184a74617cb5890ebe186bc81ffd3df1d1e43cae5c6305bb4"
+    },
+    {
+      "path": "train/data/chunk-000/file-003.parquet",
+      "sha256": "f1704a5af2299e51720e9dc1bcdb6aa6f30c0a77281444e57fd4d16175a99339"
+    },
+    {
+      "path": "train/data/chunk-000/file-004.parquet",
+      "sha256": "7e6ef034fc0acfdc9c0d2897a312c2c12ac5f706201e16f96c645e336b48878f"
+    },
+    {
+      "path": "train/data/chunk-000/file-005.parquet",
+      "sha256": "8c6b635d636f44e110050e936c675fb4e3fb2de62b0c4fd694483c0aad1bc4e9"
+    },
+    {
+      "path": "train/data/chunk-000/file-006.parquet",
+      "sha256": "49fe9a03265110e638fc92b9fc5893fbe9d6239d0a0f4955d5faa33693d30298"
+    },
+    {
+      "path": "train/data/chunk-000/file-007.parquet",
+      "sha256": "aed032cf24ce88505b4508f1da1c5ce50b16852f72bbcfd13860160f64bdd178"
+    },
+    {
+      "path": "train/data/chunk-000/file-008.parquet",
+      "sha256": "097eb44ec6da278a3cd50e3f92a284a91ed65490e188a8d845eac231d8afc788"
+    },
+    {
+      "path": "train/data/chunk-000/file-009.parquet",
+      "sha256": "22fffd83f66c52a3f2a75bedd406fa4063288376640ac8bcda7cc30be2dadc74"
+    },
+    {
+      "path": "train/data/chunk-000/file-010.parquet",
+      "sha256": "7c4eaecc501e9863552e368345276760e44609ca1acbaba085932049665885f6"
+    },
+    {
+      "path": "train/data/chunk-000/file-011.parquet",
+      "sha256": "2142fd37e91f87b71d32466ac180843debdf5da982802bf879fb6492117b3661"
+    },
+    {
+      "path": "train/data/chunk-000/file-012.parquet",
+      "sha256": "bcec3bd3235352a6a50b21d47f0b1a6d5f58a8d9b206a64e4103734cad79b81e"
+    },
+    {
+      "path": "train/data/chunk-000/file-013.parquet",
+      "sha256": "9fa9f8a12af92817215730066a7029873bea7f89bb8071cb88fe977124835fe8"
+    },
+    {
+      "path": "train/data/chunk-000/file-014.parquet",
+      "sha256": "f15b8b5f1d671e39a0b7c4d15cb6b247dac4f5910a3f474878bc7422ad6bab04"
+    },
+    {
+      "path": "train/data/chunk-000/file-015.parquet",
+      "sha256": "de71064e70eb086e1c7831e55354caac90b4a1762104b7deaee8623fb4712df9"
+    },
+    {
+      "path": "train/data/chunk-000/file-016.parquet",
+      "sha256": "a81e767b417673c3bd9dd6370b2956197cf02dedcdddfdcb6989ea56f5eb03e4"
+    },
+    {
+      "path": "train/data/chunk-000/file-017.parquet",
+      "sha256": "1e00f54aa1338ef4dbfc7dea12c3742d90fe43e10c034fbfc607536eb33ab679"
+    },
+    {
+      "path": "train/data/chunk-000/file-018.parquet",
+      "sha256": "0e941feec83a1789b6326bf0222402732ea612e347002d0db3fb9fc46d8d3215"
+    },
+    {
+      "path": "train/data/chunk-000/file-019.parquet",
+      "sha256": "2c044b523ab931981c25b200dcebdb78bf97ab5c76797ec271e7776fc82a68cf"
+    },
+    {
+      "path": "train/data/chunk-000/file-020.parquet",
+      "sha256": "002283f559d12287743bf52c4a815ab0eb47268fd78766946e27458872462821"
+    },
+    {
+      "path": "train/data/chunk-000/file-021.parquet",
+      "sha256": "9f09c5fdb359a4c73397b9cc57c65124be58d81ffb67817cf590f1bdc8d51c44"
+    },
+    {
+      "path": "train/data/chunk-000/file-022.parquet",
+      "sha256": "9aedc9a001a787203e51578a1fad37e0136d1e896ce59f1abc6744118d852f33"
+    },
+    {
+      "path": "train/data/chunk-000/file-023.parquet",
+      "sha256": "e586bbb37b2ca1bcf0f9966b388627bf579190820a8100464ef43078273f6380"
+    },
+    {
+      "path": "train/data/chunk-000/file-024.parquet",
+      "sha256": "12f6e82e4d30916e959e4f0f1138d799a33965dc4da3372b638878719c28f9cd"
+    },
+    {
+      "path": "train/data/chunk-000/file-025.parquet",
+      "sha256": "1b5c872174e3c528260cebbd4ba703c85985bd3b0887bf3a9d017c85838ff383"
+    },
+    {
+      "path": "train/data/chunk-000/file-026.parquet",
+      "sha256": "228b3186a3354f9a00b6801ad7f714f5ae2fee57eff5b0266d06e66668f37e6a"
+    },
+    {
+      "path": "train/data/chunk-000/file-027.parquet",
+      "sha256": "f9ce2683553d0d2b26aace118e1553489ad9a2fda81288db53f9820c538f63a0"
+    },
+    {
+      "path": "test/data/chunk-000/file-000.parquet",
+      "sha256": "902a993be0eb947a12eff665f64fba570405a408007022767fa7eb9b02556663"
+    },
+    {
+      "path": "test/data/chunk-000/file-001.parquet",
+      "sha256": "68216126ff442b267974f145f73644795e77d23901da793e45cb9ef0d9fc7cda"
+    },
+    {
+      "path": "test/data/chunk-000/file-002.parquet",
+      "sha256": "d8bfdd486c92f79269eccdb78978d96b5a1a23568376c94a0e420e0018c4fbdc"
+    },
+    {
+      "path": "test/data/chunk-000/file-003.parquet",
+      "sha256": "d4ea41123c1779805d4ac71fca26af33148ed4a3111869bdd69c2c754cc9fbe2"
+    },
+    {
+      "path": "test/data/chunk-000/file-004.parquet",
+      "sha256": "9a1c139ac0ccb45dda301125b71b333ea0c3fb0a92f4e4a251ccfe160bc23eed"
+    },
+    {
+      "path": "test/data/chunk-000/file-005.parquet",
+      "sha256": "0a9011839f015e90c0da8778afc5ef7a7cf4e73f68256fa16b7b9c29c04ae0d4"
+    },
+    {
+      "path": "test/data/chunk-000/file-006.parquet",
+      "sha256": "721dc5efd5139cc8f33e2ad99255c1fbf4795c4382c3cd67b1fde904b04b316f"
+    },
+    {
+      "path": "test/data/chunk-000/file-007.parquet",
+      "sha256": "f6eecfa0c935f155d6705842eeb55e90d3f170f46528bcf553b4ccd83728d51d"
+    },
+    {
+      "path": "test/data/chunk-000/file-008.parquet",
+      "sha256": "c0ade26fa8cb4c6260cd89f118fdd17f7836ed0717d7d5b64ee6444a0a0ec4af"
+    },
+    {
+      "path": "test/data/chunk-000/file-009.parquet",
+      "sha256": "673229b477046d7f9783a52ba4abc284212435c016991cffab4943819d3c06f5"
+    },
+    {
+      "path": "test/data/chunk-000/file-010.parquet",
+      "sha256": "ba6d9ee01b6bc0600622e3f70a4cd0b3ac44de4078d226225c43871473e1bb76"
+    },
+    {
+      "path": "test/data/chunk-000/file-011.parquet",
+      "sha256": "ea44dcdfeac557deaf632799cabf4805c4ca7dfe8e362bd7b7afc0365ce7575f"
+    },
+    {
+      "path": "test/data/chunk-000/file-012.parquet",
+      "sha256": "faba98c1efcee605ba8799176384940c69e80d5021792ed2e58270fc59a56b59"
+    }
+  ],
+  "sampling_period_s": 0.1,
+  "maxima": {
+    "joint_velocity_deg_s": 260.1640445775354,
+    "gripper_velocity_mm_s": 452.0004269186754,
+    "joint_excursion_deg": 226.26800014475702,
+    "gripper_excursion_mm": 100.9000011254102
+  }
+}

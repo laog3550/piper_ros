@@ -1,0 +1,40 @@
+{
+  "说明": "本轮新训练的 9999 固定指纹真机限时测试配置；独立于旧 17999 配置，使用原始双臂 14 维状态与动作。",
+  "checkpoint_index": 9999,
+  "checkpoint": "/home/mips/pi05_datas/training_runs/banana_complete_from_pi05_droid_s10000_b16_20261126/checkpoints/pi05_piper_complete_from_droid_s10000_b16/banana_20261126/9999",
+  "openpi_root": "/home/mips/piper_ros/.offline/real_17999_runtime/openpi",
+  "openpi_commit": "215abfb217dbac7d5f1273282331b9b1866c0479",
+  "normalization": "assets/local/banana_complete_bimanual_20261126/norm_stats.json",
+  "model": {
+    "action_dim": 32,
+    "action_horizon": 16,
+    "max_token_len": 200,
+    "dtype": "bfloat16",
+    "paligemma_variant": "gemma_2b_lora",
+    "action_expert_variant": "gemma_300m_lora",
+    "pi05": true,
+    "discrete_state_input": true,
+    "pytorch_compile_mode": "max-autotune"
+  },
+  "sha256": {
+    "_CHECKPOINT_METADATA": "b924747df220edeaa7e13c9efb48a4acbdf376ac2931cea9a8b93ea6d42df39d",
+    "assets/local/banana_complete_bimanual_20261126/norm_stats.json": "3c146e60928ab91626ceb9a7be0ba2c7865d8eaff6c89a087a1430074dd2fb01",
+    "params/_METADATA": "88464a384c524c50fa1a92c1685d23a79570c62807a0ccf021f5f9307fff137c",
+    "params/_sharding": "54899ee3f4d45eee96ddada379a19a9da1324792b141fa0449608620571e6b01",
+    "params/array_metadatas/process_0": "da5f8952b77ab352fa92e3e58d742bfe0db5b9c1b956212f8279895b9df03721",
+    "params/d/18b799d2b04003e18b9ca85c51ff429d": "686d8a1179d27f83785404fed0d26bd32e381acda3f255faf325db039995a08c",
+    "params/manifest.ocdbt": "20b82b964813b5ab758812b61793a6a137d73aa89099ecdb8307cf5ebf9e55be",
+    "params/ocdbt.process_0/d/0fd016d116762f7001a55b12487c41e3": "2863a69d1e8e7f7d066eabd8d4734284d03aa90e70058bb2eb527e557f328fb5",
+    "params/ocdbt.process_0/d/1556b1182df511718c9754644f95aed2": "ca641479ddad59b2e963a99c73468abadd062838f433aa14f7d0b5e9a2cae9fb",
+    "params/ocdbt.process_0/d/1d43afff1ed48556cfc43853c7730b01": "02c1980db5a5fbbcebb215251c4263404a712848c9a8c1bdaa809002b6925e53",
+    "params/ocdbt.process_0/d/7c1f1e950db13ca948e50b1ae6aa8327": "1a56f0a9fe7f9ea2d9bc435fa9831b138d9700757d9a6394252ee9b436860e74",
+    "params/ocdbt.process_0/d/9cc2b0920d41ae014c8be66374d2ccee": "84ff7427ba0d75a444ca6c1d0b78f9d8b8ce9c13d57d36844010431a08d614ad",
+    "params/ocdbt.process_0/d/cdda592e2f809b250612d4d410f55698": "fff2f8b328c86ab34912c01d5758210df1805bcd73e3709be401d1989b9b18c3",
+    "params/ocdbt.process_0/d/d3a85b356ccd76a3a4dfd6657792dfd9": "98e1043ce7676093a179001b360c1e746edabff70c755b5831341d2c34631c69",
+    "params/ocdbt.process_0/d/daea282ef05bdb3d59d5e50909e115c0": "77e3c31592453af695e3dc255b7964b9b1582c05e69492ea95bdb708109aad16",
+    "params/ocdbt.process_0/d/ee140ce261471d7665156eeee1568ddb": "99694712be8a2f0ee1e790500723a0217e5bda8aba536b1ef1decd4e6d30110f",
+    "params/ocdbt.process_0/d/f14c51c3225a01b41a5431c183571f85": "d73ce964412a34ac952273fd33d7b470be44e5e8b5a7fd8b3d522669df37f7ed",
+    "params/ocdbt.process_0/manifest.ocdbt": "2f3c41e60578f8fba123477e2e1dbefad11a996721845fbddc8a99f1117f66ca"
+  },
+  "offline_evaluation": "/home/mips/pi05_datas/evaluations/pi05_bimanual_checkpoint9999_20261127_v1/验证结论.json"
+}

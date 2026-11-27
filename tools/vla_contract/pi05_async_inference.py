@@ -1,0 +1,138 @@
+"""异步推理与动作块交接的纯调度逻辑；不读取硬件、文件或策略。
+
+推理线程持续消费最新观测并覆盖待交接结果；交接线程只在执行器确认上一个
+动作块后提交下一块。这样推理不会等待控制器确认，控制器也能始终拿到最新的
+新鲜动作块。旧结果被覆盖时不计入待提交队列，避免过期动作块追尾。
+"""
+from dataclasses import dataclass
+import threading
+import time
+
+DEFAULT_SOURCE_AGE_LIMIT_NS=350_000_000
+DEFAULT_OUTPUT_AGE_LIMIT_NS=100_000_000
+
+
+@dataclass(frozen=True)
+class PendingChunk:
+    """一次推理的完整结果；交接线程据此生成动作文件和请求。"""
+    prediction: object
+    observation: object
+    observation_path: str
+    captured: dict
+    frame_sequence: int
+    inference_started_ns: int
+    inference_finished_ns: int
+    inference_ms: float
+    inference_finished_monotonic_ns: int=0
+
+
+def fresh_for_handoff(pending,now_ns,*,source_age_limit_ns=DEFAULT_SOURCE_AGE_LIMIT_NS,
+                      output_age_limit_ns=DEFAULT_OUTPUT_AGE_LIMIT_NS,now_monotonic_ns=None):
+    """观测年龄和推理完成年龄都满足执行器交接窗口时，动作块才允许提交。"""
+    oldest_monotonic=pending.captured.get('oldest_source_monotonic_ns')
+    if oldest_monotonic is not None and now_monotonic_ns is not None:
+        source_age=now_monotonic_ns-oldest_monotonic
+    else:
+        source_age=now_ns-pending.captured['oldest_source_timestamp_ns']
+    if pending.inference_finished_monotonic_ns and now_monotonic_ns is not None:
+        output_age=now_monotonic_ns-pending.inference_finished_monotonic_ns
+    else:
+        output_age=now_ns-pending.inference_finished_ns
+    return 0<=source_age<=source_age_limit_ns and 0<=output_age<=output_age_limit_ns
+
+
+class PendingSlot:
+    """只保留最新一份推理结果；推理线程写入会覆盖尚未交接的旧结果。"""
+    def __init__(self):
+        self._lock=threading.Lock()
+        self._value=None
+
+    def put(self,value):
+        with self._lock:self._value=value
+
+    def take(self):
+        with self._lock:
+            value,self._value=self._value,None
+            return value
+
+
+class AsyncChunkPipeline:
+    """推理生产者与按序交接者的组合；两个线程通过最新结果槽解耦。"""
+    def __init__(self,*,next_observation,infer,publish,wait_accepted,should_stop,
+                 clock=time,slot=None,source_age_limit_ns=DEFAULT_SOURCE_AGE_LIMIT_NS,
+                 output_age_limit_ns=DEFAULT_OUTPUT_AGE_LIMIT_NS,poll_seconds=.001):
+        if not callable(next_observation) or not callable(infer) or not callable(publish):
+            raise ValueError('异步推理回调必须可调用')
+        if not callable(wait_accepted) or not callable(should_stop):
+            raise ValueError('异步推理确认回调必须可调用')
+        self._next_observation=next_observation
+        self._infer=infer
+        self._publish=publish
+        self._wait_accepted=wait_accepted
+        self._should_stop=should_stop
+        self._clock=clock
+        self._slot=slot if slot is not None else PendingSlot()
+        self._source_age_limit_ns=source_age_limit_ns
+        self._output_age_limit_ns=output_age_limit_ns
+        self._poll_seconds=poll_seconds
+        self.stop_event=threading.Event()
+        self._thread=None
+        self._error=None
+        self._stats_lock=threading.Lock()
+        self.inference_calls=0
+        self.dropped_stale_chunks=0
+
+    @property
+    def error(self):
+        return self._error
+
+    def start(self):
+        if self._thread is not None:raise RuntimeError('异步推理已经启动')
+        self._thread=threading.Thread(target=self._produce,name='pi05-async-inference',daemon=True)
+        self._thread.start()
+
+    def stop(self,timeout=2.):
+        self.stop_event.set()
+        if self._thread is not None:self._thread.join(timeout=timeout)
+
+    def _produce(self):
+        try:
+            while not self.stop_event.is_set():
+                observation=self._next_observation(self.stop_event)
+                if observation is None:
+                    if not self.stop_event.is_set():self._clock.sleep(self._poll_seconds)
+                    continue
+                if self.stop_event.is_set():break
+                pending=self._infer(observation)
+                if self.stop_event.is_set():break
+                self._slot.put(pending)
+                with self._stats_lock:self.inference_calls+=1
+        except BaseException as error:
+            self._error=error
+            self.stop_event.set()
+
+    def _raise_if_failed(self):
+        if self._error is not None:raise self._error
+
+    def handoff(self):
+        sequence=0
+        while not self._should_stop():
+            self._raise_if_failed()
+            pending=self._slot.take()
+            if pending is None:
+                self._clock.sleep(self._poll_seconds)
+                continue
+            monotonic=getattr(self._clock,'monotonic_ns',None)
+            if not fresh_for_handoff(pending,self._clock.time_ns(),
+                                     source_age_limit_ns=self._source_age_limit_ns,
+                                     output_age_limit_ns=self._output_age_limit_ns,
+                                     now_monotonic_ns=None if monotonic is None else monotonic()):
+                with self._stats_lock:self.dropped_stale_chunks+=1
+                continue
+            if self._should_stop():break
+            self._publish(pending,sequence)
+            if not self._wait_accepted(sequence):
+                if self._should_stop():break
+                raise RuntimeError('动作交接确认超时')
+            sequence+=1
+        return sequence

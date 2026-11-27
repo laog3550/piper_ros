@@ -1,0 +1,21 @@
+{
+  "schema_version": "piper_timed_guard/4",
+  "说明": "在 v3 数据集极值门禁基础上，只把关节速度上限缩放为 0.5 倍；其余阈值仍与数据集统计绑定。新增跨动作块过渡时间，用于控制器从上一个下发目标平滑接入新动作块。",
+  "joint_velocity_scale": 0.5,
+  "joint_velocity_deg_s": 130.0820222887677,
+  "gripper_velocity_mm_s": 452.0004269186754,
+  "joint_excursion_deg": 226.26800014475702,
+  "gripper_excursion_mm": 100.9000011254102,
+  "projection_margin_deg": 26.016404457753538,
+  "gripper_projection_margin_mm": 45.20004269186754,
+  "state_deviation_deg": 104.06561783101415,
+  "tracking_deviation_deg": 20.81312356620283,
+  "chunk_transition_seconds": 0.3,
+  "command_limit_margin_deg": 0.2,
+  "feedback_limit_tolerance_deg": 0.2,
+  "motion_statistics": {
+    "path": "config/pi05_dataset_motion_bounds.v1.json",
+    "sha256": "1dbda2449ee9a55fe88c57322cf73ef8224ee8873412ac813e956002a0e37568"
+  },
+  "门禁推导": "关节速度上限 = v3 数据集最大关节速度 × joint_velocity_scale；夹爪速度、关节与夹爪位移上限、越界投影容差、观测状态差上限和跟随误差上限保持 v3 值。速度与位移上限在跨动作块时保持连续；chunk_transition_seconds 为新动作块接入时的目标过渡时长。command_limit_margin_deg 让下发目标在静态限位内侧留出余量，feedback_limit_tolerance_deg 允许实测姿态因跟随过冲略微超过指令限位。"
+}
