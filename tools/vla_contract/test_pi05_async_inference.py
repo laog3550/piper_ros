@@ -2,7 +2,66 @@
 import time
 import unittest
 from dataclasses import replace
-from pi05_async_inference import AsyncChunkPipeline,PendingChunk,fresh_for_handoff
+from pi05_async_inference import AsyncChunkPipeline,PendingChunk,StaleHandoff,fresh_for_handoff,wait_for_acceptance
+
+
+class AcceptanceClock:
+    def __init__(self,resume_delay=.001):
+        self.now=0.
+        self.resume_delay=resume_delay
+
+    def monotonic(self):return self.now
+
+    def sleep(self,seconds):self.now+=max(seconds,self.resume_delay)
+
+
+class AcceptanceWaitTests(unittest.TestCase):
+    def test_confirmed_request_survives_waiter_resuming_after_deadline(self):
+        # 确认在期限内完成，但等待线程恢复时已经跨过 200 ms。
+        clock=AcceptanceClock(resume_delay=.25)
+        self.assertTrue(wait_for_acceptance(560,
+            read_accepted=lambda:560 if clock.now>=.018 else 559,
+            should_stop=lambda:False,clock=clock))
+        self.assertEqual(clock.now,.25)
+
+    def test_missing_confirmation_still_times_out_with_sequence_evidence(self):
+        clock=AcceptanceClock()
+        with self.assertRaisesRegex(RuntimeError,'请求序号=560，最后确认序号=559，等待=200.0 ms'):
+            wait_for_acceptance(560,read_accepted=lambda:559,should_stop=lambda:False,clock=clock)
+        self.assertAlmostEqual(clock.now,.2)
+
+    def test_controller_exit_is_not_reported_as_successful_acceptance(self):
+        clock=AcceptanceClock()
+        self.assertFalse(wait_for_acceptance(560,read_accepted=lambda:559,
+            should_stop=lambda:True,clock=clock))
+        self.assertEqual(clock.now,0.)
+
+    def test_final_confirmation_is_counted_when_motion_deadline_also_passes(self):
+        clock=AcceptanceClock(resume_delay=.25)
+        self.assertTrue(wait_for_acceptance(560,read_accepted=lambda:560 if clock.now>=.018 else 559,
+            should_stop=lambda:clock.now>=.2,clock=clock))
+
+    def test_motion_deadline_during_unconfirmed_request_is_not_an_acceptance(self):
+        clock=AcceptanceClock(resume_delay=.25)
+        self.assertFalse(wait_for_acceptance(560,read_accepted=lambda:559,
+            should_stop=lambda:clock.now>=.2,clock=clock))
+
+    def test_missing_confirmation_after_waiter_stall_still_stops(self):
+        clock=AcceptanceClock(resume_delay=.25)
+        with self.assertRaisesRegex(RuntimeError,'最后确认序号=None，等待=250.0 ms'):
+            wait_for_acceptance(560,read_accepted=lambda:None,should_stop=lambda:False,clock=clock)
+
+    def test_matching_stale_rejection_is_distinct_from_acceptance(self):
+        with self.assertRaises(StaleHandoff) as raised:
+            wait_for_acceptance(224,read_accepted=lambda:223,should_stop=lambda:False,
+                read_rejected=lambda:{'sequence':224,'recoverable':True,'reason':'动作块过期'})
+        self.assertEqual(raised.exception.sequence,224)
+
+    def test_old_rejection_cannot_skip_an_unconfirmed_new_request(self):
+        clock=AcceptanceClock()
+        with self.assertRaisesRegex(RuntimeError,'确认超时'):
+            wait_for_acceptance(225,read_accepted=lambda:223,should_stop=lambda:False,clock=clock,
+                read_rejected=lambda:{'sequence':224,'recoverable':True,'reason':'动作块过期'})
 
 
 def pending(value,*,finished_ns=None,oldest_ns=None):
@@ -14,6 +73,37 @@ def pending(value,*,finished_ns=None,oldest_ns=None):
 
 
 class AsyncPipelineTests(unittest.TestCase):
+    def test_drop_during_file_write_reuses_unpublished_sequence(self):
+        published=[];waited=[]
+        class Slot:
+            def take(self):return pending(len(published))
+        def publish(chunk,sequence):
+            published.append(sequence)
+            return len(published)>1
+        def wait(sequence):waited.append(sequence);return True
+        pipeline=AsyncChunkPipeline(next_observation=lambda stop:None,infer=lambda obs:None,
+            publish=publish,wait_accepted=wait,should_stop=lambda:bool(waited),slot=Slot())
+        self.assertEqual(pipeline.handoff(),1)
+        self.assertEqual(published,[0,0])
+        self.assertEqual(waited,[0])
+        self.assertEqual(pipeline.dropped_stale_chunks,1)
+
+    def test_rejected_published_chunk_advances_sequence_without_counting_as_accepted(self):
+        published=[];waited=[]
+        class Slot:
+            def take(self):return pending(len(published))
+        def publish(chunk,sequence):published.append(sequence)
+        def wait(sequence):
+            waited.append(sequence)
+            if sequence==0:raise StaleHandoff(sequence,'动作块过期')
+            return True
+        pipeline=AsyncChunkPipeline(next_observation=lambda stop:None,infer=lambda obs:None,
+            publish=publish,wait_accepted=wait,should_stop=lambda:len(waited)==2,slot=Slot())
+        self.assertEqual(pipeline.handoff(),1)
+        self.assertEqual(published,[0,1])
+        self.assertEqual(pipeline.rejected_stale_chunks,1)
+        self.assertEqual(pipeline.dropped_stale_chunks,1)
+
     def test_handoff_keeps_sequence_contiguous_and_prefers_newest_pending(self):
         published=[];counter=iter(range(10**6));start=time.monotonic()
         def next_observation(stop):

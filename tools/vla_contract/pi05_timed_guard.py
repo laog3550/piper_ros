@@ -63,6 +63,12 @@ def load_guard(path=DEFAULT):
             value=guard.get(key)
             if type(value) not in (int,float) or not np.isfinite(value) or not 0<=value<=.5:
                 raise ValueError(f'v4 {key} 必须位于 0～0.5°')
+        margins=guard.get('joint_limit_margins_deg')
+        if margins is not None:
+            base=guard['command_limit_margin_deg']
+            if (not isinstance(margins,list) or len(margins)!=6 or
+                    any(type(v) not in (int,float) or not np.isfinite(v) or not base<=v<=5 for v in margins)):
+                raise ValueError('v4 joint_limit_margins_deg 必须为六个不小于基本余量且不超过 5° 的有限数值')
         source=guard['motion_statistics']
         stats_path=(ROOT/source['path']).resolve()
         if not stats_path.is_relative_to(ROOT/'config'):raise ValueError('数据集运动统计必须位于 config 内')
@@ -130,6 +136,17 @@ def validate_packet(raw,effective,state,driver_lower,driver_upper,margin_deg,mod
     actual,_=numeric_chunk(effective,state)
     if not np.array_equal(actual,expected):raise ValueError('执行目标与驱动限位投影结果不一致')
     return actual,state,corrections
+
+def publish_request_if_fresh(path,request,*,is_fresh):
+    """临时文件写完后再检查时效；过期请求不能替换执行器正在读取的请求。"""
+    path=Path(path);temporary=path.with_suffix('.tmp.json')
+    temporary.write_text(json.dumps(request,ensure_ascii=False,indent=2)+'\n')
+    if not is_fresh():
+        temporary.unlink()
+        return False
+    temporary.replace(path)
+    return True
+
 
 def persist(out,prediction,observed,metadata,guard,guard_sha,driver_lower,driver_upper):
     out=Path(out);raw=np.asarray(prediction['actions'],dtype=np.float32)

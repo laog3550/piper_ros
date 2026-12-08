@@ -3,6 +3,11 @@
 
 import argparse
 import numpy as np
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from piper_control_schema import control_spec
 
 
 ACTION_SPACE = "absolute_joint_position_7"
@@ -12,7 +17,7 @@ MODEL_ACTION_DIM = 32
 ACTION_HORIZON = 16
 
 
-def _vector(value, *, sequence=False, gripper_space="zero-corrected", dim=7):
+def _vector(value, *, sequence=False, gripper_space="zero-corrected", dim=7, control_mode='position', effort_action_source='follower_next_state'):
     if gripper_space not in ("raw", "zero-corrected"):
         raise ValueError("gripper_space 必须为 raw 或 zero-corrected")
     array = np.asarray(value, dtype=np.float32)
@@ -20,11 +25,16 @@ def _vector(value, *, sequence=False, gripper_space="zero-corrected", dim=7):
         if array.ndim != 2 or array.shape[1] != dim or array.shape[0] != ACTION_HORIZON:
             raise ValueError(f"Piper action 必须为 {ACTION_HORIZON}×{dim} 的绝对目标")
     elif array.shape != (dim,):
-        raise ValueError(f"Piper state 必须为 {dim} 维，每臂 joint1..joint6 rad + gripper m")
+        raise ValueError(f"Piper state 必须为 {dim} 维：位置使用 rad/m，新增夹爪力矩使用 N·m")
     if not np.isfinite(array).all():
-        raise ValueError("Piper 位置含非有限数")
-    if gripper_space == "zero-corrected" and np.any(array[..., 6::7] < 0):
+        raise ValueError("Piper 状态或动作含非有限数")
+    position_dim = dim if control_mode == 'position' else dim // 8 * 7
+    if gripper_space == "zero-corrected" and np.any(array[..., 6:position_dim:7] < 0):
         raise ValueError("旧版零点校正空间中的夹爪开口为负")
+    low, high = (-32.768, 32.767) if effort_action_source == 'follower_next_state' else (0.,5.)
+    if sequence and control_mode == 'position_effort' and np.any(
+            (array[..., position_dim:] < low) | (array[..., position_dim:] > high)):
+        raise ValueError(f'夹爪动作力矩须在 {low}～{high} N·m 内，且来源语义必须明确')
     return array
 
 
@@ -46,17 +56,19 @@ def _image(value, *, truncate=False):
 class PiperInputs:
     """LeRobot 观测或同名推理输入到 openpi 模型输入，保留绝对位置语义。"""
 
-    def __init__(self, arm="left", *, gripper_space="zero-corrected"):
+    def __init__(self, arm="left", *, gripper_space="zero-corrected", control_mode='position', effort_action_source='follower_next_state'):
         if arm not in ("left", "right", "bimanual"):
             raise ValueError("arm 必须为 left/right/bimanual")
         if gripper_space not in ("raw", "zero-corrected"):
             raise ValueError("gripper_space 必须为 raw 或 zero-corrected")
-        self.dim = 14 if arm == "bimanual" else 7
+        self.dim = control_spec(control_mode, ('left', 'right') if arm == 'bimanual' else (arm,), effort_action_source)['state_action_dim']
+        self.control_mode = control_mode
+        self.effort_action_source = effort_action_source
         self.arm = arm
         self.gripper_space = gripper_space
 
     def __call__(self, data):
-        if set(data) - {"images", "state", "actions", "prompt"}:
+        if set(data) - {"images", "state", "actions", "prompt", 'action_mask'}:
             raise ValueError("Piper 输入含未知字段")
         if not {"images", "state", "prompt"} <= set(data):
             raise ValueError("Piper 输入缺图像、状态或任务文本")
@@ -81,7 +93,7 @@ class PiperInputs:
         left = self.arm in ("left", "bimanual")
         right = self.arm in ("right", "bimanual")
         result = {
-            "state": _vector(data["state"], gripper_space=self.gripper_space, dim=self.dim),
+            "state": _vector(data["state"], gripper_space=self.gripper_space, dim=self.dim, control_mode=self.control_mode),
             "image": {"base_0_rgb": top, "left_wrist_0_rgb": left_image,
                       "right_wrist_0_rgb": right_image},
             "image_mask": {"base_0_rgb": np.True_, "left_wrist_0_rgb": np.bool_(left),
@@ -89,16 +101,29 @@ class PiperInputs:
             "prompt": prompt,
         }
         if "actions" in data:
-            result["actions"] = _vector(data["actions"], sequence=True, gripper_space=self.gripper_space, dim=self.dim)
+            actions = data['actions']
+            if self.control_mode == 'position_effort':
+                if 'action_mask' not in data:
+                    raise ValueError('位置/力矩训练必须提供 action_mask，旧数据须重新转换')
+                mask = np.asarray(data['action_mask'])
+                if (mask.shape != (ACTION_HORIZON, self.dim) or not np.isin(mask, (0, 1)).all()
+                        or not np.all(mask[:, :self.dim // 8 * 7])):
+                    raise ValueError('action_mask 必须与动作窗口同形、仅含 0/1，且位置维有效')
+                actions = np.where(mask, np.asarray(actions), 0.)
+                result['action_mask'] = np.pad(mask.astype(bool), ((0, 0), (0, MODEL_ACTION_DIM-self.dim)))
+            result["actions"] = _vector(actions, sequence=True, gripper_space=self.gripper_space,
+                                        dim=self.dim, control_mode=self.control_mode, effort_action_source=self.effort_action_source)
         return result
 
 
 class PiperOutputs:
-    """从 32 维内部动作提取单臂 7 维或左后右排列的双臂 14 维绝对目标。"""
+    """按契约提取 7/14 维位置动作，或末尾追加力矩的 8/16 维动作。"""
 
-    def __init__(self, arm="left", *, gripper_space="zero-corrected"):
-        contract = PiperInputs(arm, gripper_space=gripper_space)
+    def __init__(self, arm="left", *, gripper_space="zero-corrected", control_mode='position', effort_action_source='follower_next_state'):
+        contract = PiperInputs(arm, gripper_space=gripper_space, control_mode=control_mode, effort_action_source=effort_action_source)
         self.dim = contract.dim
+        self.control_mode = control_mode
+        self.effort_action_source = effort_action_source
         self.gripper_space = gripper_space
 
     def __call__(self, data):
@@ -106,7 +131,8 @@ class PiperOutputs:
         if actions.shape != (ACTION_HORIZON, MODEL_ACTION_DIM) or not np.isfinite(actions).all():
             raise ValueError("模型动作必须为有限的 16×32")
         return {"actions": _vector(actions[:, :self.dim], sequence=True,
-                                   gripper_space=self.gripper_space, dim=self.dim)}
+                                   gripper_space=self.gripper_space, dim=self.dim, control_mode=self.control_mode,
+                                   effort_action_source=self.effort_action_source)}
 
 
 def self_test():

@@ -1100,7 +1100,8 @@ class Console(QMainWindow):
         if self._closing or not path or path in self.audit_pending:
             return
         self.audit_pending[path] = self.audit_pool.submit(
-            audit_saved_episode, Path(path), self.gripper_calibration_path, self.camera_profile_path)
+            audit_saved_episode, Path(path), self.gripper_calibration_path, self.camera_profile_path,
+            effort_action_source=self.config.get('effort_action_source'))
         self.message.setText(f"正在离线审核 {Path(path).name}…")
         self._refresh_audit_cells()
 

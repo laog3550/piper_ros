@@ -22,6 +22,7 @@ case "$mode" in
       echo '总超时须为 30～600 秒，包含加载和预热；模型只执行一个 1.6 秒动作块。' >&2
       exit 2
     fi
+    if (($#)); then shift; fi
     runtime="$task_root/.offline/real_17999_runtime"
     site="$runtime/venv/lib/python3.11/site-packages"
     export PYTHONNOUSERSITE=1
@@ -50,10 +51,10 @@ case "$mode" in
     args=(--output-dir "$output")
     if [[ "$mode" == prepare ]]; then args+=(--prepare-only); fi
     if [[ "$mode" == infer-left ]]; then args+=(--execution-mode left_hold_right); fi
-    exec /usr/bin/timeout --signal=TERM --kill-after=3s "${wall_timeout}s" "$runtime/venv/bin/python" -u "$task_root/tools/vla_contract/run_pi05_real_once.py" "${args[@]}"
+    exec /usr/bin/timeout --signal=TERM --kill-after=3s "${wall_timeout}s" "$runtime/venv/bin/python" -u "$task_root/tools/vla_contract/run_pi05_real_once.py" "${args[@]}" "$@"
     ;;
   *)
-    echo '用法：bash pi05_real_control.sh initial [--side both|left|right]（推理后回位）| recover [--side ...]（急停后回位）| estop [--dry-run] | infer [总超时秒数] | infer-left [总超时秒数] | prepare [总超时秒数]' >&2
+    echo '用法：bash pi05_real_control.sh initial [--side both|left|right]（推理后回位）| recover [--side ...]（急停后回位）| estop [--dry-run] | infer [总超时秒数] [--gripper-effort-nm 左 [右]] | infer-left [总超时秒数] [--gripper-effort-nm 左 [右]] | prepare [总超时秒数]' >&2
     exit 2
     ;;
 esac

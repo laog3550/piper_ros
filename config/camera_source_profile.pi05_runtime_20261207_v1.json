@@ -1,0 +1,76 @@
+{
+  "schema_version": "piper_pi05_runtime_camera_source/1",
+  "version_id": "pi05_runtime_camera_source_20261207_v1",
+  "status": "verified_for_pi05_raw_rgb_session",
+  "scope": "仅当前发布者进程的原始 RGB 推理来源，不用于训练数据验收或几何控制。",
+  "calibration_version": "camera_info_snapshot_pi05_runtime_20261207_v1",
+  "installation_epoch_id": "piper_camera_installation_20261110_operator_confirmed_v1",
+  "installation_policy": "沿用操作员确认未改动的装置；严格匹配本版本内参及六路发布者 GID，相机重启后重新只读核对。",
+  "camera_map": {
+    "path": "config/camera_map.json",
+    "sha256": "4f6e19311ce7ce1a25259e94e1745fa30e82da6a8155d86def9cd7b56dad3ca7"
+  },
+  "intrinsics": {
+    "path": "config/collection_camera_info_snapshot.pi05_runtime_20261207_v1.json",
+    "sha256": "556678d28d513ce6bbd4f4e9e0b044cda9b3c58f7f7515dbca5a13820dc98fcb"
+  },
+  "intrinsic_absolute_tolerance": 1e-06,
+  "rgb_spec": {
+    "width": 640,
+    "height": 480,
+    "encoding": "rgb8",
+    "fps_by_role": {
+      "left_wrist": 15,
+      "right_wrist": 15,
+      "top": 30
+    }
+  },
+  "geometry_verified": false,
+  "cameras": {
+    "left_wrist": {
+      "node": "/camera_wrist_left/camera_wrist_left",
+      "rgb_topic": "/camera_wrist_left/color/image_raw",
+      "info_topic": "/camera_wrist_left/color/camera_info",
+      "frame_id": "camera_wrist_left_color_optical_frame",
+      "device_service": "/camera_wrist_left/get_device_info",
+      "device_service_type": "orbbec_camera_msgs/srv/GetDeviceInfo",
+      "model": "Orbbec Gemini 305",
+      "serial": "CV27561000MR",
+      "usb_serial": "CV27561000MR",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    },
+    "right_wrist": {
+      "node": "/camera_wrist_right/camera_wrist_right",
+      "rgb_topic": "/camera_wrist_right/color/image_raw",
+      "info_topic": "/camera_wrist_right/color/camera_info",
+      "frame_id": "camera_wrist_right_color_optical_frame",
+      "device_service": "/camera_wrist_right/get_device_info",
+      "device_service_type": "orbbec_camera_msgs/srv/GetDeviceInfo",
+      "model": "Orbbec Gemini 305",
+      "serial": "CV275610002H",
+      "usb_serial": "CV275610002H",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    },
+    "top": {
+      "node": "/camera_top/D455",
+      "rgb_topic": "/camera_top/D455/color/image_raw",
+      "info_topic": "/camera_top/D455/color/camera_info",
+      "frame_id": "D455_color_optical_frame",
+      "device_service": "/camera_top/D455/device_info",
+      "device_service_type": "realsense2_camera_msgs/srv/DeviceInfo",
+      "model": "Intel RealSense D455",
+      "serial": "338122301303",
+      "usb_serial": "250343060799",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    }
+  },
+  "version_note": "三路设备身份及 USB 序列号在线核对，双腕内参与原冻结值一致；仅顶部共同焦距比例存在小差异，其余参数不变。保留原训练快照，按当前稳定 CameraInfo 单独冻结，不放宽运行时容差。",
+  "runtime_identity": {
+    "path": ".offline/observation_recovery_20261207_v1/runtime_identity.json",
+    "sha256": "3a44e3d2b6f45312e8fac656c722ed7b0010de0114f3dd3e59d805a35368505d"
+  },
+  "historical_training_profile": {
+    "path": "config/camera_source_profile.20261119_top30_v3.json",
+    "sha256": "1e7e94e574bb49f28662c0c32d59b0c5557e88c07b7e7a0c0afa8a755054ffea"
+  }
+}

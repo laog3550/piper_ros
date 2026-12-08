@@ -1,7 +1,7 @@
 """异步推理与动作块交接的纯调度逻辑；不读取硬件、文件或策略。
 
-推理线程持续消费最新观测并覆盖待交接结果；交接线程只在执行器确认上一个
-动作块后提交下一块。这样推理不会等待控制器确认，控制器也能始终拿到最新的
+推理线程持续消费最新观测并覆盖待交接结果；交接线程只在执行器确认接收或
+明确拒绝已过期块后提交下一块。这样推理不会等待控制器确认，控制器也能始终拿到最新的
 新鲜动作块。旧结果被覆盖时不计入待提交队列，避免过期动作块追尾。
 """
 from dataclasses import dataclass
@@ -10,6 +10,38 @@ import time
 
 DEFAULT_SOURCE_AGE_LIMIT_NS=350_000_000
 DEFAULT_OUTPUT_AGE_LIMIT_NS=100_000_000
+
+
+class StaleHandoff(RuntimeError):
+    """执行器只拒绝了过期块；交接者须提交下一序号的新结果。"""
+    def __init__(self,sequence,reason):
+        super().__init__(reason)
+        self.sequence=sequence
+
+
+def wait_for_acceptance(sequence,*,read_accepted,should_stop,clock=time,
+                        timeout_seconds=.2,poll_seconds=.001,read_rejected=None):
+    """到达等待期限后仍复核确认，避免线程恢复较晚时漏掉已落盘的确认。"""
+    started=clock.monotonic()
+    deadline=started+timeout_seconds
+    def check_rejected():
+        rejected=None if read_rejected is None else read_rejected()
+        if rejected and rejected.get('sequence')==sequence and rejected.get('recoverable') is True:
+            raise StaleHandoff(sequence,rejected['reason'])
+    while clock.monotonic()<deadline:
+        accepted=read_accepted()
+        if accepted==sequence:return True
+        check_rejected()
+        if should_stop():return False
+        clock.sleep(min(poll_seconds,max(0.,deadline-clock.monotonic())))
+    # 不能仅凭等待线程超过期限就判定执行器没有确认。
+    accepted=read_accepted()
+    if accepted==sequence:return True
+    check_rejected()
+    if should_stop():return False
+    elapsed_ms=(clock.monotonic()-started)*1000
+    raise RuntimeError(f'动作交接确认超时（请求序号={sequence}，最后确认序号={accepted}，'
+                       f'等待={elapsed_ms:.1f} ms）')
 
 
 @dataclass(frozen=True)
@@ -81,6 +113,7 @@ class AsyncChunkPipeline:
         self._stats_lock=threading.Lock()
         self.inference_calls=0
         self.dropped_stale_chunks=0
+        self.rejected_stale_chunks=0
 
     @property
     def error(self):
@@ -115,7 +148,7 @@ class AsyncChunkPipeline:
         if self._error is not None:raise self._error
 
     def handoff(self):
-        sequence=0
+        sequence=0;handed_off=0
         while not self._should_stop():
             self._raise_if_failed()
             pending=self._slot.take()
@@ -130,9 +163,20 @@ class AsyncChunkPipeline:
                 with self._stats_lock:self.dropped_stale_chunks+=1
                 continue
             if self._should_stop():break
-            self._publish(pending,sequence)
-            if not self._wait_accepted(sequence):
+            if self._publish(pending,sequence) is False:
+                with self._stats_lock:self.dropped_stale_chunks+=1
+                continue
+            try:accepted=self._wait_accepted(sequence)
+            except StaleHandoff as error:
+                if error.sequence!=sequence:raise
+                with self._stats_lock:
+                    self.dropped_stale_chunks+=1
+                    self.rejected_stale_chunks+=1
+                sequence+=1
+                continue
+            if not accepted:
                 if self._should_stop():break
                 raise RuntimeError('动作交接确认超时')
             sequence+=1
-        return sequence
+            handed_off+=1
+        return handed_off

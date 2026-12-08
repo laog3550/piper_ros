@@ -28,7 +28,7 @@ from completion_validation import (TASK_COMPLETION_TOPIC, supports_source_valida
                                    header_receive_ns, recorded_image_preview)
 from startup_readiness import StartupReadiness
 from camera_sync import rgb_subscription_qos
-from collection_contract import complete_task_metadata
+from collection_contract import complete_task_metadata, control_spec
 from vlm_annotations import (required_text, validate_annotation, validate_plan,
                              validate_plan_link, validate_skill_context)
 
@@ -187,7 +187,10 @@ def required_topics_for_episode(topics, mode, metadata):
     if isinstance(metadata, dict) and metadata.get("action_source") == "follower_next_state":
         required = [topic for topic in required if not (
             topic.startswith(("/piper_direct/", "/piper_vector/"))
-            and topic.endswith("/master_target"))]
+            and topic.endswith("/master_target") and not (
+                metadata.get('control_mode') == 'position_effort'
+                and metadata.get('effort_action_source', 'command') == 'command'
+                and topic.startswith('/piper_direct/')))]
     return required
 
 
@@ -635,9 +638,16 @@ class Recorder:
 
     def _start_data_monitor(self):
         required = self.metadata['required_topics']
+        fields = self.metadata.get('task_metadata', {})
+        effort_topics = [topic for topic in required if fields.get('control_mode') == 'position_effort'
+                         and fields.get('effort_action_source', 'command') == 'command'
+                         and topic.startswith('/piper_direct/') and topic.endswith('/master_target')]
+        feedback_topics = [topic for topic in required if fields.get('control_mode') == 'position_effort'
+                           and topic.startswith('/piper_direct/') and topic.endswith('/slave_feedback')]
         topics = [topic for topic in required if topic in self.frame_topics
                   or topic.endswith('/color/camera_info')
-                  or (topic.startswith('/piper_vector/') and topic.endswith('/slave_feedback'))]
+                  or (topic.startswith('/piper_vector/') and topic.endswith('/slave_feedback'))
+                  or topic in effort_topics or topic in feedback_topics]
         self._startup_subscriptions = []
         self._startup_rgb_subscriptions = []
         if not topics:
@@ -646,6 +656,32 @@ class Recorder:
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from rosidl_runtime_py.utilities import get_message
         vector_type = get_message('piper_msgs/msg/PiperArmVector')
+
+        def validate_feedback(raw, topic):
+            message=deserialize_message(raw,get_message('piper_msgs/msg/PiperDirectCanFrame'))
+            if message.can_id!=0x2A8:return None
+            payload=bytes(message.raw_data)
+            if (len(payload)!=8 or message.header.frame_id!='can_'+topic.split('/')[2]
+                    or payload[6]&0x3f or not payload[6]&0x40 or message.gripper_status!=payload[6]
+                    or not math.isfinite(message.gripper_effort_nm)
+                    or not math.isclose(int.from_bytes(payload[4:6],'big',signed=True)/1000,
+                                        message.gripper_effort_nm,abs_tol=1e-9)
+                    or not math.isfinite(message.gripper_position_m)
+                    or not math.isclose(int.from_bytes(payload[:4],'big',signed=True)*1e-6,
+                                        message.gripper_position_m,abs_tol=1e-9)):
+                raise ValueError('从臂夹爪反馈字段、使能或故障状态无效')
+            return True
+
+        def validate_effort(raw):
+            message = deserialize_message(raw, get_message('piper_msgs/msg/PiperDirectCanFrame'))
+            if message.can_id != 0x159:
+                return None
+            payload = bytes(message.raw_data)
+            value = int.from_bytes(payload[4:6], 'big') / 1000 if len(payload) == 8 else float('nan')
+            if (len(payload) != 8 or payload[6:] != bytes((1, 0)) or not 0 <= value <= 5
+                    or not math.isclose(value, message.gripper_effort_nm, abs_tol=1e-9)):
+                raise ValueError('初始夹爪力矩指令未使能、越界或包含清错/零点操作')
+            return {'effort_nm': value, 'raw_data': payload.hex(), 'can_id': 0x159}
 
         def validate_vector(raw):
             message = deserialize_message(raw, vector_type)
@@ -662,13 +698,18 @@ class Recorder:
         monitor = StartupReadiness(
             topics, validate_vector, camera_topics=camera_topics,
             max_camera_skew_ms=getattr(self, 'max_camera_skew_ms', 40),
-            camera_sync_startup_sec=getattr(self, 'camera_sync_startup_sec', 5.0))
+            camera_sync_startup_sec=getattr(self, 'camera_sync_startup_sec', 5.0),
+            effort_topics=effort_topics, effort_validator=validate_effort,
+            frame_validators={topic:lambda raw,t=topic:validate_feedback(raw,t) for topic in feedback_topics})
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        feedback_qos = QoSProfile(depth=32, reliability=ReliabilityPolicy.BEST_EFFORT)
         for topic in topics:
-            msgtype = ('piper_msgs/msg/PiperArmVector' if topic.startswith('/piper_vector/') else
+            msgtype = ('piper_msgs/msg/PiperDirectCanFrame' if topic in effort_topics or topic in feedback_topics else
+                       'piper_msgs/msg/PiperArmVector' if topic.startswith('/piper_vector/') else
                        'sensor_msgs/msg/CameraInfo' if topic.endswith('/camera_info') else
                        'sensor_msgs/msg/Image')
-            subscription_qos = rgb_subscription_qos(self.node, topic) if topic in camera_topics else qos
+            subscription_qos = (rgb_subscription_qos(self.node, topic) if topic in camera_topics else
+                                feedback_qos if topic in feedback_topics else qos)
             if topic in camera_topics:
                 monitor.camera_sync.subscription_reliability[topic] = subscription_qos.reliability.name
             subscription = self.node.create_subscription(
@@ -723,6 +764,12 @@ class Recorder:
         fields = dict(fields)
         if mode == "task":
             fields = complete_task_metadata(self.config, fields)
+        elif getattr(self, 'config', {}).get('control_mode') == 'position_effort':
+            arm_mode = fields.get('arm_mode')
+            if arm_mode not in ('LEFT', 'RIGHT', 'BIMANUAL'):
+                raise ValueError('位置/力矩技能采集须显式指定 arm_mode')
+            fields.update(control_spec('position_effort', ('left', 'right') if arm_mode == 'BIMANUAL'
+                                       else (arm_mode.lower(),), self.config.get('effort_action_source','follower_next_state')))
         if getattr(self, "gripper_calibration_path", None):
             fields["gripper_calibration_evidence"] = gripper_calibration_evidence(self.gripper_calibration_path)
         if mode == "skill" and "vlm" not in fields and skill not in SKILLS:

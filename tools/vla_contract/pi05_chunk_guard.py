@@ -7,6 +7,7 @@ GRIPPERS=np.array([6,13])
 LOWER=np.array([-150,-2,-170,-100,-70,-180],dtype=float)*np.pi/180
 UPPER=np.array([150,180,2,100,70,180],dtype=float)*np.pi/180
 RAW_CLOSED=np.array([-.0018,-.0011])
+GRIPPER_COORDINATE_SCHEMA='piper_model_raw_can_opening/1'
 EXECUTION_MODES=('bimanual','left_hold_right')
 
 
@@ -19,8 +20,10 @@ class ActionValidationError(ValueError):
 
 def numeric_chunk(actions,state):
     actions,state=np.asarray(actions,dtype=float),np.asarray(state,dtype=float)
-    if actions.shape!=(16,14) or state.shape!=(14,) or not np.isfinite(actions).all() or not np.isfinite(state).all():
-        raise ValueError('动作块必须为有限的 16×14，状态必须为有限的十四维')
+    if state.shape not in ((14,),(16,)) or actions.shape!=(16,state.size) or not np.isfinite(actions).all() or not np.isfinite(state).all():
+        raise ValueError('动作块必须为有限的 16×14 或 16×16，状态维度须一致')
+    if state.size==16 and (np.any(actions[:,14:] < -32.768) or np.any(actions[:,14:] > 32.767)):
+        raise ValueError('从臂实测力矩目标超出有符号反馈协议范围')
     return actions,state
 
 
@@ -29,7 +32,9 @@ def execution_actions(raw_actions,state,mode):
     if mode not in EXECUTION_MODES:raise ValueError('未知执行模式')
     raw_actions,state=numeric_chunk(raw_actions,state)
     effective=raw_actions.copy()
-    if mode=='left_hold_right':effective[:,7:14]=state[7:14]
+    if mode=='left_hold_right':
+        effective[:,7:14]=state[7:14]
+        if state.size==16:effective[:,15]=state[15]
     return effective
 
 
@@ -79,8 +84,8 @@ def desired_at(actions,state,elapsed_s):
 def transition_target(desired,offset,progress):
     """新动作块接入时，把切换瞬间的位置偏置按二次平滑权重衰减到零。"""
     desired=np.asarray(desired,dtype=float);offset=np.asarray(offset,dtype=float)
-    if desired.shape!=(14,) or offset.shape!=(14,) or not np.isfinite(desired).all() or not np.isfinite(offset).all():
-        raise ValueError('过渡目标与偏置必须为有限的十四维')
+    if desired.shape not in ((14,),(16,)) or offset.shape!=desired.shape or not np.isfinite(desired).all() or not np.isfinite(offset).all():
+        raise ValueError('过渡目标与偏置必须为同形的有限十四维或十六维向量')
     if not np.isfinite(progress) or not 0<=progress<=1:
         raise ValueError('过渡进度必须位于 0～1')
     return desired+offset*(1-progress)**2
@@ -89,31 +94,46 @@ def transition_target(desired,offset,progress):
 class Limiter:
     """关节目标速度最多 3°/s、偏移最多 5°；夹爪最多 2 mm/s、偏移最多 2 mm。"""
     def __init__(self,state,*,joint_velocity_deg_s=3.,joint_excursion_deg=5.,
-                 gripper_velocity_mm_s=2.,gripper_excursion_mm=2.,limit_margin_deg=0.):
+                 gripper_velocity_mm_s=2.,gripper_excursion_mm=2.,limit_margin_deg=0.,
+                 joint_limit_margins_deg=None,driver_lower=None,driver_upper=None):
         self.initial=np.asarray(state,dtype=float).copy()
-        if self.initial.shape!=(14,) or not np.isfinite(self.initial).all():
+        if self.initial.shape not in ((14,),(16,)) or not np.isfinite(self.initial).all():
             raise ValueError('初始状态无效')
         if not np.isfinite(limit_margin_deg) or not 0<=limit_margin_deg<=.5:
             raise ValueError('关节指令限位余量必须位于 0～0.5°')
         self.limit_margin=np.deg2rad(limit_margin_deg)
-        if np.any(LOWER+self.limit_margin>=UPPER-self.limit_margin):
+        margins=np.full(6,limit_margin_deg) if joint_limit_margins_deg is None else np.asarray(joint_limit_margins_deg,dtype=float)
+        if (margins.shape!=(6,) or not np.isfinite(margins).all() or
+                np.any(margins<limit_margin_deg) or np.any(margins>5)):
+            raise ValueError('各关节内侧余量须为六个不小于基本余量且不超过 5° 的有限数值')
+        lower=np.tile(LOWER,2);upper=np.tile(UPPER,2)
+        if driver_lower is not None or driver_upper is not None:
+            driver_lower=np.asarray(driver_lower,dtype=float);driver_upper=np.asarray(driver_upper,dtype=float)
+            if (driver_lower.shape!=(12,) or driver_upper.shape!=(12,) or
+                    not np.isfinite(driver_lower).all() or not np.isfinite(driver_upper).all()):
+                raise ValueError('驱动上下限须同时提供双臂十二维有限弧度值')
+            lower=np.maximum(lower,driver_lower);upper=np.minimum(upper,driver_upper)
+        self.command_lower=lower+np.tile(np.deg2rad(margins),2)
+        self.command_upper=upper-np.tile(np.deg2rad(margins),2)
+        if np.any(self.command_lower>=self.command_upper):
             raise ValueError('关节指令限位余量过大')
         self.position=self.initial.copy()
-        for offset in (0,7):
-            self.position[offset:offset+6]=np.clip(self.position[offset:offset+6],
-                LOWER+self.limit_margin,UPPER-self.limit_margin)
+        self.position[JOINTS]=np.clip(self.position[JOINTS],self.command_lower,self.command_upper)
         settings=np.asarray([joint_velocity_deg_s,joint_excursion_deg,
                              gripper_velocity_mm_s,gripper_excursion_mm],dtype=float)
         if not np.isfinite(settings).all() or np.any(settings<=0):raise ValueError('限幅参数必须为有限正数')
-        self.radius=np.full(14,np.deg2rad(joint_excursion_deg));self.radius[GRIPPERS]=gripper_excursion_mm/1000
-        self.velocity=np.full(14,np.deg2rad(joint_velocity_deg_s));self.velocity[GRIPPERS]=gripper_velocity_mm_s/1000
+        self.radius=np.full(self.initial.size,np.deg2rad(joint_excursion_deg));self.radius[GRIPPERS]=gripper_excursion_mm/1000
+        self.velocity=np.full(self.initial.size,np.deg2rad(joint_velocity_deg_s));self.velocity[GRIPPERS]=gripper_velocity_mm_s/1000
+        if self.initial.size==16:
+            self.radius[14:]=np.inf
+            self.velocity[14:]=1.  # 力矩目标限速 1 N·m/s，与位置门禁独立。
         self.velocity_limited=0
         self.excursion_limited=0
         self.gripper_closed_clipped=0
 
     def step(self,desired,dt):
         desired=np.asarray(desired,dtype=float)
-        if desired.shape!=(14,) or not np.isfinite(desired).all() or not 0<dt<=.04:
+        if desired.shape!=self.initial.shape or not np.isfinite(desired).all() or not 0<dt<=.04:
             raise ValueError('期望目标或控制周期无效')
         radius=self.radius
         bounded=np.clip(desired,self.initial-radius,self.initial+radius)
@@ -126,9 +146,7 @@ class Limiter:
         step=np.clip(delta,-velocity*dt,velocity*dt)
         self.velocity_limited+=int(np.any(abs(step-delta)>1e-12))
         self.position+=step
-        for offset in (0,7):
-            self.position[offset:offset+6]=np.clip(self.position[offset:offset+6],
-                LOWER+self.limit_margin,UPPER-self.limit_margin)
+        self.position[JOINTS]=np.clip(self.position[JOINTS],self.command_lower,self.command_upper)
         return self.position.copy()
 
 
@@ -136,3 +154,13 @@ def gripper_command_counts(raw,arm_index):
     if not np.isfinite(raw) or arm_index not in (0,1):
         raise ValueError('夹爪参数无效')
     return int(round(float(np.clip(raw-RAW_CLOSED[arm_index],0,.1))*1e6))
+
+
+def model_state_from_can_feedback(state):
+    """把运行时 CAN 开口换算为模型 raw 位置；关节和有符号力矩保持原值。"""
+    state=np.asarray(state,dtype=float)
+    if state.shape not in ((14,),(16,)) or not np.isfinite(state).all():
+        raise ValueError('运行时 CAN 状态须为有限的十四维或十六维向量')
+    model=state.copy()
+    model[GRIPPERS]+=RAW_CLOSED
+    return model

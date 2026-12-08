@@ -1,7 +1,7 @@
 """验证原始动作拒绝、时效、混合单位和执行限幅。"""
 import unittest
 import numpy as np
-from pi05_chunk_guard import Limiter,desired_at,transition_target,gripper_command_counts,validate,JOINTS,GRIPPERS,ActionValidationError
+from pi05_chunk_guard import Limiter,desired_at,transition_target,gripper_command_counts,validate,JOINTS,GRIPPERS,ActionValidationError,LOWER,UPPER
 
 
 class GuardTests(unittest.TestCase):
@@ -59,6 +59,36 @@ class GuardTests(unittest.TestCase):
         for _ in range(5):current=limiter.step(target,.04)
         self.assertLessEqual(np.rad2deg(current[4]),70-.2+1e-9)
         with self.assertRaises(ValueError):Limiter(self.state,limit_margin_deg=.6)
+
+    def test_joint5_inner_margin_respects_both_sides_and_stricter_driver_limits(self):
+        margins=[.2,.2,.2,.2,2.5,.2]
+        for dim in (14,16):
+            state=np.r_[self.state,[.1,-.2]] if dim==16 else self.state.copy()
+            lower=np.tile(LOWER,2);upper=np.tile(UPPER,2)
+            lower[4]=np.deg2rad(-65);upper[4]=np.deg2rad(60)
+            before_lower=lower.copy();before_upper=upper.copy()
+            limiter=Limiter(state,joint_velocity_deg_s=1000.,joint_excursion_deg=1000.,
+                limit_margin_deg=.2,joint_limit_margins_deg=margins,driver_lower=lower,driver_upper=upper)
+            target=state.copy();target[JOINTS]=upper+np.deg2rad(10)
+            for _ in range(12):current=limiter.step(target,.04)
+            np.testing.assert_allclose(current[JOINTS],upper-np.deg2rad(margins*2),atol=1e-12)
+            self.assertAlmostEqual(np.rad2deg(current[4]),57.5)
+            self.assertAlmostEqual(np.rad2deg(current[11]),67.5)
+            target[JOINTS]=lower-np.deg2rad(10)
+            for _ in range(12):current=limiter.step(target,.04)
+            np.testing.assert_allclose(current[JOINTS],lower+np.deg2rad(margins*2),atol=1e-12)
+            np.testing.assert_array_equal(lower,before_lower);np.testing.assert_array_equal(upper,before_upper)
+            if dim==16:np.testing.assert_array_equal(current[14:],state[14:])
+
+    def test_joint_margin_and_driver_limits_reject_invalid_configuration(self):
+        for margins in ([.2]*5,[.1]*6,[.2]*4+[float('nan'),.2],[.2]*4+[5.01,.2]):
+            with self.subTest(margins=margins),self.assertRaises(ValueError):
+                Limiter(self.state,limit_margin_deg=.2,joint_limit_margins_deg=margins)
+        with self.assertRaises(ValueError):Limiter(self.state,driver_lower=np.zeros(12))
+        lower=np.tile(LOWER,2);upper=np.tile(UPPER,2)
+        lower[4]=0;upper[4]=np.deg2rad(4)
+        with self.assertRaises(ValueError):
+            Limiter(self.state,joint_limit_margins_deg=[.2,.2,.2,.2,2.5,.2],driver_lower=lower,driver_upper=upper)
 
     def test_transition_target_starts_at_anchor_and_decays_to_new_chunk(self):
         desired=np.full(14,.1);offset=np.full(14,.05)

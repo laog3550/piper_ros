@@ -1,0 +1,22 @@
+{
+  "schema_version": "piper_grasp_flow/1",
+  "reviewed": false,
+  "require_site_verification": true,
+  "task_phase": "banana_first_pick_and_place",
+  "side": "left",
+  "release_mode": "air_drop_into_box",
+  "release_gate": "model_intent",
+  "contact_profile_sha256": null,
+  "acquire_gate": "closing_intent",
+  "acquire_motion_mode": "hold",
+  "retain_latched_effort_on_model_overshoot": true,
+  "closing_intent_travel_mm": 5.0,
+  "closing_intent_confirm_seconds": 0.1,
+  "stable_seconds": 0.5,
+  "stable_opening_span_mm": 0.2,
+  "acquire_timeout_seconds": 20.0,
+  "resume_timeout_seconds": 1.5,
+  "release_confirm_seconds": 0.1,
+  "release_commit_seconds": 0.3,
+  "说明": "夹爪流程模板，未核验不能执行。默认hold模式等待夹稳后放行；parallel_guarded模式还须绑定正解来源、在线末端反馈核对及并行运动参数。无绝对开口窗口。模型开爪及卸载意图连续确认0.1秒后，仅保持该次夹爪开爪及卸载目标0.3秒，随后交回模型；其他关节继续跟随模型。不要求关节区域或固定释放开口差，配置与真机效果需独立核验。"
+}

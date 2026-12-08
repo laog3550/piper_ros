@@ -12,10 +12,11 @@
   "tracking_deviation_deg": 20.81312356620283,
   "chunk_transition_seconds": 0.3,
   "command_limit_margin_deg": 0.2,
+  "joint_limit_margins_deg": [0.2, 0.2, 0.2, 0.2, 2.5, 0.2],
   "feedback_limit_tolerance_deg": 0.2,
   "motion_statistics": {
     "path": "config/pi05_dataset_motion_bounds.v1.json",
     "sha256": "1dbda2449ee9a55fe88c57322cf73ef8224ee8873412ac813e956002a0e37568"
   },
-  "门禁推导": "关节速度上限 = v3 数据集最大关节速度 × joint_velocity_scale；夹爪速度、关节与夹爪位移上限、越界投影容差、观测状态差上限和跟随误差上限保持 v3 值。速度与位移上限在跨动作块时保持连续；chunk_transition_seconds 为新动作块接入时的目标过渡时长。command_limit_margin_deg 让下发目标在静态限位内侧留出余量，feedback_limit_tolerance_deg 允许实测姿态因跟随过冲略微超过指令限位。"
+  "门禁推导": "关节速度上限 = v3 数据集最大关节速度 × joint_velocity_scale；夹爪速度、关节与夹爪位移上限、越界投影容差、观测状态差上限和跟随误差上限保持 v3 值。速度与位移上限在跨动作块时保持连续；chunk_transition_seconds 为新动作块接入时的目标过渡时长。command_limit_margin_deg 为基本内侧余量，joint_limit_margins_deg 按 joint1～6 对双臂设置内侧余量，并在静态契约与驱动读回限位的交集内应用。2026-11-30 对 joint5 采用 2.5° 内侧余量以覆盖本次上限附近观测到的约 2.119° 正跟踪偏差；反馈越界容差仍为 0.2°，不修改驱动限位。"
 }

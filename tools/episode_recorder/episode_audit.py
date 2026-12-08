@@ -427,6 +427,7 @@ def image_check(observed):
 
 
 def contract_check(metadata, arm_mode, action_source):
+    from collection_contract import control_spec
     fields = metadata.get("task_metadata")
     fields = fields if isinstance(fields, dict) else {}
     problems = []
@@ -440,8 +441,9 @@ def contract_check(metadata, arm_mode, action_source):
         problems.append("缺少非空 task_metadata.language_instruction")
     if fields.get("time_domain") != "unix_ns":
         problems.append("缺少显式 time_domain=unix_ns")
-    if fields.get("action_space") != "absolute_joint_position_7":
-        problems.append("缺少显式 action_space=absolute_joint_position_7")
+    expected_space = control_spec(fields.get('control_mode', 'position'))['action_space']
+    if fields.get("action_space") != expected_space:
+        problems.append(f"缺少显式 action_space={expected_space}")
     if action_source not in ("master_target", "follower_next_state"):
         problems.append(f"未知 action_source={action_source}")
     elif action_source == "follower_next_state" and fields.get("action_source") not in (None, action_source):
@@ -494,7 +496,7 @@ def segment_rows(segments):
 
 def audit_episode(episode, *, arm_mode=None, action_source=None, thresholds=None,
                   gripper_calibration=None, camera_profile_path=None,
-                  reader_factory=None, deserialize=None):
+                  reader_factory=None, deserialize=None, effort_action_source=None):
     """只读审核一条已保存 Episode；可预期的问题写入报告，不向调用方抛出。"""
     thresholds = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
     episode = Path(episode)
@@ -519,7 +521,7 @@ def audit_episode(episode, *, arm_mode=None, action_source=None, thresholds=None
     report["data_requirements"] = {
         "fps": thresholds["fps"], "action_horizon": thresholds["action_horizon"],
         "camera_capture_fps_may_differ": True,
-        "state_action_dim": 7 * len(arms), "image_size": "640x480 rgb8",
+        "state_action_dim": (8 if fields.get('control_mode') == 'position_effort' else 7) * len(arms), "image_size": "640x480 rgb8",
         "images": ["top_rgb", *(f"{arm}_wrist_rgb" for arm in arms)],
         "language_instruction": True, "gripper_space": "zero-corrected"}
     if reader_factory is None and deserialize is None:
@@ -574,13 +576,20 @@ def audit_episode(episode, *, arm_mode=None, action_source=None, thresholds=None
             _reader_factory=reader_factory, _deserialize=deserialize,
             gripper_space="zero-corrected",
             _metadata_override=metadata if metadata.get("mode") == "task" else None,
-            _task_start_at_ready=metadata.get("mode") == "task")
+            _task_start_at_ready=metadata.get("mode") == "task",effort_action_source=effort_action_source)
     except (ValueError, OSError) as error:
         add_check(report, "alignment", "时间对齐", "fail", str(error))
         add_check(report, "sequence", "序列连续性", "fail", "无法建立连续有效片段",
                   {"full_coverage": False, "segments": []})
         return finalize(report)
     quality = validated["_quality"]
+    effort = quality.get('gripper_effort')
+    if effort:
+        unknown = sum(row['unknown_frames'] for row in effort.values())
+        add_check(report, 'effort_labels', '力矩标签', 'warn' if unknown else 'pass',
+                  ('未知力矩使用 action_mask 排除，不切断位置轨迹；' if unknown else '全部力矩标签均通过原始来源核验；')
+                  + '；'.join(f"{arm} 有效 {row['valid_frames']} 帧、未知 {row['unknown_frames']} 帧"
+                             for arm, row in effort.items()), effort)
     segments = segment_rows(quality["segments"])
     usable = [item for item in segments if item["usable"]]
     rejected = len(quality["rejected_frames"])
@@ -654,6 +663,7 @@ def main():
     parser.add_argument("--max-age-ms", type=float, default=100.0)
     parser.add_argument("--max-camera-gap-ms", type=float, default=100.0)
     parser.add_argument("--fps", type=int, default=10)
+    parser.add_argument('--effort-action-source',choices=('follower_next_state','command'))
     args = parser.parse_args()
     if min(args.max_source_skew_ms, args.max_camera_skew_ms, args.max_can_skew_ms,
            args.max_age_ms, args.max_camera_gap_ms) <= 0 or args.fps <= 0:
@@ -668,7 +678,7 @@ def main():
     if not episodes:
         parser.error(f"{args.path} 下没有已保存 Episode")
     reports = [audit_saved_episode(episode, args.gripper_calibration, args.camera_profile,
-                                   arm_mode=args.arm_mode, thresholds=thresholds)
+                                   arm_mode=args.arm_mode, thresholds=thresholds,effort_action_source=args.effort_action_source)
                for episode in episodes]
     counts = Counter(report["verdict"] for report in reports)
     result = {"schema_version": AUDIT_SCHEMA, "audited_at_unix_ns": time.time_ns(),

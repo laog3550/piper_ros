@@ -3,6 +3,10 @@
 import hashlib
 import json
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from piper_control_schema import CONTROL_MODES, EFFORT_SOURCES, control_spec, recorded_effort_source
 
 
 SKILLS = ("pick_and_place_banana_in_box", "flip_box_lid_bimanual", "latch_box_lid_bimanual")
@@ -63,6 +67,16 @@ def collection_contract_diagnostics(config, arm_mode, calibration_version, data_
     """Separate recorded source declarations from training acceptance."""
     records = collection_version_records()
     action_source = config.get("action_source", "master_target")
+    control_mode = config.get("control_mode", "position")
+    arms = ('left', 'right') if arm_mode == 'BIMANUAL' else (arm_mode.lower(),)
+    spec = control_spec(control_mode, arms, config.get('effort_action_source', 'follower_next_state'))
+    if control_mode == 'position_effort' and any(
+            f'/piper_direct/{arm}/{kind}' not in config.get('topics', ())
+            for arm in arms for kind in (('master_target', 'slave_feedback')
+                if spec['effort_action_source'] == 'command' else ('slave_feedback',))):
+        raise ValueError('位置/力矩采集必须录制执行臂的原始指令和反馈话题'
+                         if spec['effort_action_source']=='command' else
+                         '实测力矩采集必须录制执行臂的原始从臂反馈话题')
     if action_source not in ("master_target", "follower_next_state"):
         raise ValueError("action_source 必须为 master_target 或 follower_next_state")
     calibration_raw = calibration_version == records.get("calibration_version", {}).get("version_id")
@@ -108,6 +122,10 @@ def collection_contract_diagnostics(config, arm_mode, calibration_version, data_
             "status": "pending",
             "detail": "正式训练资格须由独立证据和逐 Episode 审计核准；采集声明与版本号不能授予资格"},
     }
+    if control_mode=='position_effort':
+        checks['action_space']['detail'] += ('；每臂追加一维从臂下一时刻有符号实测力矩目标'
+                                             if spec['effort_action_source']=='follower_next_state' else
+                                             '；每臂追加一维原始主臂指令力矩')
     if config.get("camera_profile_path"):
         from camera_source_profile import load_profile
         profile = load_profile(config["camera_profile_path"])
@@ -125,10 +143,11 @@ def collection_contract_diagnostics(config, arm_mode, calibration_version, data_
         declarations["time_domain"] = "unix_ns"
     if mapping_ready:
         declarations.update(
-            action_space="absolute_joint_position_7",
+            action_space=spec['action_space'],
             action_provenance=("teleoperation_follower_next_state"
                                if action_source == "follower_next_state" else "human_demonstration"),
             action_source=action_source)
+        declarations.update(spec)
     return {"checks": checks, "blockers": blockers,
             "declarations": declarations, "metadata_claimable": bool(mapping_ready and time_declared),
             "training_eligibility": {"eligible": False, "status": "pending_independent_evidence_and_audit"}}

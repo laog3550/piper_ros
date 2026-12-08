@@ -14,6 +14,10 @@ import tempfile
 import numpy as np
 from camera_source_profile import episode_profile_acceptance
 from camera_sync import causal_rgb_candidates, header_rate_stats
+from collection_contract import CONTROL_MODES, EFFORT_SOURCES, control_spec, recorded_effort_source
+from gripper_effort_labels import EffortLabels
+from piper_episode_splits import plan_episode_splits,describe_episode_split
+from piper_control_schema import CONFIRMED_LAST_FRAME_POLICY
 
 try:
     from rosbags.rosbag2 import Reader
@@ -36,6 +40,17 @@ CAN_ACTIONS = {arm: f"/piper_vector/{arm}/master_target" for arm in ("left", "ri
 CAN_IDS = {"master_target": [0x155, 0x156, 0x157, 0x159],
            "slave_feedback": [0x2A5, 0x2A6, 0x2A7, 0x2A8]}
 VECTOR_TYPE = "piper_msgs/msg/PiperArmVector"
+DIRECT_TYPE = 'piper_msgs/msg/PiperDirectCanFrame'
+DIRECT_MSG = '''std_msgs/Header header
+uint32 can_id
+uint8[8] raw_data
+uint8 joint_index
+float64[2] joint_position_rad
+float64 gripper_position_m
+float64 gripper_effort_nm
+uint8 gripper_status
+uint8 gripper_set_zero
+'''
 SKILLS = ("pick_and_place_banana_in_box", "flip_box_lid_bimanual", "latch_box_lid_bimanual")
 ACTION_HORIZON = 16
 VECTOR_MSG = """std_msgs/Header header
@@ -57,6 +72,7 @@ TYPESTORE = None
 if Reader is not None:
     TYPESTORE = get_typestore(Stores.ROS2_HUMBLE)
     TYPESTORE.register(get_types_from_msg(VECTOR_MSG, VECTOR_TYPE))
+    TYPESTORE.register(get_types_from_msg(DIRECT_MSG, DIRECT_TYPE))
 ALIGNMENT_POLICY = "causal_rgb_bundle_v1"
 FOLLOWER_ALIGNMENT_POLICY = "causal_follower_next_state_v1"
 ACTION_PROVENANCE = {"master_target": "human_demonstration",
@@ -109,9 +125,20 @@ def training_contract_reasons(meta, expected_mode, accepted_checks=(), action_so
     if action_source not in ACTION_PROVENANCE:
         return [f"未知 action_source={action_source}"]
     for key, expected in (("arm_mode", expected_mode), ("time_domain", "unix_ns"),
-                          ("action_space", "absolute_joint_position_7")):
+                          ("action_space", control_spec(fields.get('control_mode', 'position'))['action_space'])):
         if fields.get(key) != expected:
             reasons.append(f"缺少显式 {key}={expected} 元数据")
+    if fields.get('control_mode') == 'position_effort' and expected_mode in ('LEFT', 'RIGHT', 'BIMANUAL'):
+        spec = control_spec('position_effort', ('left', 'right') if expected_mode == 'BIMANUAL'
+                            else (expected_mode.lower(),), recorded_effort_source(fields))
+        legacy = fields.get('gripper_effort', {}).get('schema_version') == 'piper_gripper_effort/1'
+        expected_gripper = dict(spec['gripper_effort'])
+        if legacy and 'semantics' not in fields.get('gripper_effort', {}):
+            expected_gripper.pop('semantics')
+        checks = {**spec, 'gripper_effort': expected_gripper}
+        if any(fields.get(key) != value for key, value in checks.items()
+               if key not in ('action_mask','effort_action_source') or key in fields):
+            reasons.append('位置/力矩字段契约的顺序、维度、单位或原始来源声明不一致')
     expected_provenance = ACTION_PROVENANCE[action_source]
     if fields.get("action_provenance") != expected_provenance:
         if "action_provenance" not in accepted_checks:
@@ -375,7 +402,7 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                  _metadata_override=None, _reader_factory=None, _deserialize=None,
                  _raw_signed_gripper=False, completion_header_range=None,
                  gripper_space="zero-corrected", purpose="legacy_unlabeled",
-                 _task_start_at_ready=False):
+                 _task_start_at_ready=False, control_mode=None, effort_action_source=None):
     if gripper_space not in ("raw", "zero-corrected"):
         fail("gripper_space 必须为 raw 或 zero-corrected")
     if gripper_space == "raw" and input_format != "can-vector":
@@ -393,6 +420,15 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
         if require_training_contract or materialize or spool_dir is not None or source_acceptance is not None:
             fail("停止后元数据覆盖仅可用于不授予导出资格的只读完成帧检查")
         meta = dict(_metadata_override)
+    declared_mode = (meta.get('task_metadata') or {}).get('control_mode', 'position')
+    control_mode = declared_mode if control_mode is None else control_mode
+    fields = meta.get('task_metadata') or {}
+    effort_action_source = recorded_effort_source(fields) if effort_action_source is None else effort_action_source
+    spec = control_spec(control_mode, arms, effort_action_source)
+    if declared_mode == 'position_effort' and control_mode != declared_mode:
+        fail('位置/力矩 Episode 不可隐式降级为纯位置')
+    if control_mode == 'position_effort' and input_format != 'can-vector':
+        fail('位置/力矩导出必须使用 can-vector 及原始 CAN 力矩来源')
     if _task_start_at_ready and (_metadata_override is None or meta.get("mode") != "task"):
         fail("完整任务就绪网格仅可用于不授予导出资格的只读任务检查")
     binding = (meta.get("task_metadata") or {}).get("gripper_calibration_evidence")
@@ -469,8 +505,13 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
     transport_diagnostics = {}
     if set(extra_frame_topics) & set(vector_topics):
         fail("完成帧必须引用相机 Image 话题")
-    needed = {*camera_topics, *vector_topics, *extra_frame_topics}
+    effort_topics = ({f'/piper_direct/{arm}/{kind}': (arm, kind)
+                      for arm in arms for kind in (('master_target', 'slave_feedback')
+                        if effort_action_source == 'command' else ('slave_feedback',))}
+                     if control_mode == 'position_effort' else {})
+    needed = {*camera_topics, *vector_topics, *extra_frame_topics, *effort_topics}
     streams = {topic: [] for topic in needed}
+    effort_events = {topic: [] for topic in effort_topics}
     raw_vectors = {topic: {} for topic in vector_topics}
     vector_quality = {topic: {} for topic in vector_topics}
     raw_quality = {topic: {} for topic in vector_topics}
@@ -486,7 +527,8 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
         if not needed <= found:
             fail(f"{path}: 缺少话题 {sorted(needed - found)}")
         for conn in connections:
-            expected_type = ("std_msgs/msg/String" if conn.topic in diagnostic_topics else
+            expected_type = (DIRECT_TYPE if conn.topic in effort_topics else
+                             "std_msgs/msg/String" if conn.topic in diagnostic_topics else
                              "sensor_msgs/msg/Image" if conn.topic in extra_frame_topics else TYPES[conn.topic])
             if conn.msgtype != expected_type or conn.ext.serialization_format != "cdr":
                 fail(f"{conn.topic}: 消息类型或序列化格式不符")
@@ -534,7 +576,27 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                 continue
             timestamp, topic = stamp(message), conn.topic
             error = None
-            if topic in camera_topics:
+            if topic in effort_topics:
+                arm, kind = effort_topics[topic]
+                expected_id = 0x159 if kind == 'master_target' else 0x2A8
+                if message.can_id != expected_id:
+                    continue
+                payload = bytes(message.raw_data)
+                if len(payload) != 8 or message.header.frame_id != 'can_' + arm:
+                    fail(f'{topic}: 夹爪原始帧或 CAN 接口归属无效')
+                value = int.from_bytes(payload[4:6], 'big', signed=kind == 'slave_feedback') / 1000
+                if (not math.isfinite(message.gripper_effort_nm)
+                        or not math.isclose(value, message.gripper_effort_nm, abs_tol=1e-9)
+                        or not math.isclose(int.from_bytes(payload[:4], 'big', signed=True) * 1e-6,
+                                            message.gripper_position_m, abs_tol=1e-9)
+                        or payload[6] != message.gripper_status):
+                    fail(f'{topic}: 力矩/位置/状态与原始 CAN 字节不一致')
+                valid = (0 <= value <= 5 and payload[6:] == bytes((1, 0))
+                         and message.gripper_set_zero == payload[7])
+                effort_events[topic].append((timestamp, value, valid) if kind == 'master_target'
+                                             else (timestamp, int(payload[6])))
+                can_stamps = None
+            elif topic in camera_topics:
                 value, can_stamps = image(message, topic, materialize, spool_dir), None
             elif topic in extra_frame_topics:
                 value, can_stamps = None, None
@@ -588,6 +650,8 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
             fail(f"{topic}: 缺少录制区间内的 CAN 传输诊断")
     for topic, values in streams.items():
         if not values:
+            if topic in effort_topics and effort_topics[topic][1] == 'master_target':
+                continue  # 有话题但没有指令时保留未知掩码，不伪造力矩。
             fail(f"{path}: {topic} 没有消息")
         if any(a[0] > b[0] for a, b in zip(values, values[1:])):
             fail(f"{path}: {topic} 的 Header 时间戳倒退")
@@ -646,6 +710,11 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
             if len(other) != len(action_times) or any(abs(item[0] - ref) > jitter_ns for item, ref in zip(other, action_times)):
                 fail(f"{path}: 左右示教动作未同步")
     indexes = {topic: [item[0] for item in values] for topic, values in streams.items()}
+    effort_labels = {arm: EffortLabels(effort_events[f'/piper_direct/{arm}/master_target'],
+                                       effort_events[f'/piper_direct/{arm}/slave_feedback'], max_age_ns)
+                     for arm in arms} if effort_topics and effort_action_source == 'command' else {}
+    effort_status = {topic: dict(effort_events[topic]) for topic in effort_topics
+                     if effort_topics[topic][1] == 'slave_feedback'}
 
     def hold_at(timestamp):
         for segment in hold_segments:
@@ -797,6 +866,39 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
         if hold_actions:
             hold_info = dict(next(iter(hold_actions.values())))
             hold_info["arms"] = sorted(topic.split("/")[2] for topic in hold_actions)
+        effort_proofs = {}
+        if effort_topics:
+            state_efforts, action_efforts, effort_masks = [], [], []
+            for arm in arms:
+                topic = f'/piper_direct/{arm}/slave_feedback'
+                feedback_stamp = can_sources[state_topics[arm]][3]
+                actual, value, _, _ = preceding(topic, feedback_stamp)
+                # 观测力矩必须来自与夹爪位置相同的反馈帧，不能拼入较新的反馈。
+                if actual != can_sources[state_topics[arm]][3]:
+                    raise InvalidFrame(f'{topic}: 力矩与位置不是同一原始夹爪反馈帧')
+                state_efforts.append(value)
+                if effort_action_source == 'command':
+                    command_reference = action_reference if follower_action else can_sources[action_topics[arm]][3]
+                    value, proof = effort_labels[arm].at(command_reference)
+                else:
+                    target_ref = reference + action_period_ns
+                    target_stamp = action_can_sources[state_topics[arm]][3] if follower_action else target_ref
+                    try:
+                        at, value, _, _ = preceding(topic, target_stamp, allow_after_stop_ns=action_period_ns)
+                        status = effort_status[topic][at]
+                        valid = (0 <= target_ref-at <= max_age_ns and not status & 0x3f and bool(status & 0x40)
+                                 and (not follower_action or at == target_stamp))
+                        proof = {'valid':valid,'target_feedback_stamp_ns':at,'effort_reference_ns':target_ref,
+                                 'reason':'从臂下一时刻实测力矩' if valid else '下一时刻从臂夹爪反馈失能、故障或超窗'}
+                    except InvalidFrame:
+                        value, proof = 0., {'valid':False,'reason':'缺少下一时刻从臂力矩反馈'}
+                    if not proof['valid']:value=0.
+                proof['observation_feedback_stamp_ns'] = feedback_stamp
+                effort_proofs[arm] = proof
+                action_efforts.append(value)
+                effort_masks.append(float(proof['valid']))
+            states.append(np.asarray(state_efforts, dtype=np.float32))
+            actions.append(np.asarray(action_efforts, dtype=np.float32))
         frame = {"task": task, "observation.state": np.concatenate(states),
                  "action": np.concatenate(actions), "__source_header_ns__": source_stamps,
                  "__action_source_header_ns__": action_source_stamps,
@@ -808,7 +910,10 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
                  "__source_vector_quality__": {topic: vector_quality[topic][source_stamps[topic]]
                      for topic in vector_topics if topic in source_stamps} if input_format == "can-vector" else {},
                  "__action_source_vector_quality__": {topic: vector_quality[topic][action_source_stamps[topic]]
-                     for topic in action_source_stamps} if follower_action and input_format == "can-vector" else {}}
+                     for topic in action_source_stamps if topic in vector_quality} if follower_action and input_format == "can-vector" else {}}
+        if effort_topics:
+            frame['action_mask'] = np.asarray([1.] * (7 * len(arms)) + effort_masks, dtype=np.float32)
+            frame['__effort_provenance__'] = effort_proofs
         for camera in ("top_rgb", *(f"{arm}_wrist_rgb" for arm in arms)):
             topic = CAMERAS[camera]
             if camera_selection is None:
@@ -984,13 +1089,26 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
         meta["_completion_errors"] = completion_errors
         meta["_completion_proofs"] = completion_proofs
         meta["_continuous_source_domains"] = domains
+    if effort_topics and frames:
+        summaries = {}
+        for i, arm in enumerate(arms):
+            known = [float(f['action'][-len(arms) + i]) for f in frames if f['action_mask'][-len(arms) + i]]
+            summaries[arm] = {'valid_frames': len(known), 'unknown_frames': len(frames) - len(known),
+                'action_min_nm': min(known) if known else None, 'action_max_nm': max(known) if known else None,
+                'action_constant': bool(known) and len(set(known)) == 1,
+                'invalid_reasons': dict(Counter(f['__effort_provenance__'][arm]['reason'] for f in frames
+                                                if not f['__effort_provenance__'][arm]['valid'])),
+                '说明': '未知标签只存占位并置 action_mask=0，不参与统计或损失；恒定标签不能证明自适应调力。'}
+        meta['_quality']['gripper_effort'] = summaries
     return meta, frames
 
 
-def features(arms):
-    names = [f"{arm}.{joint}" for arm in arms for joint in JOINTS]
+def features(arms, control_mode='position', effort_action_source='follower_next_state'):
+    names = control_spec(control_mode, arms, effort_action_source)['feature_names']
     result = {key: {"dtype": "float32", "shape": (len(names),), "names": names}
               for key in ("observation.state", "action")}
+    if control_mode == 'position_effort':
+        result['action_mask'] = {'dtype': 'float32', 'shape': (len(names),), 'names': names}
     for camera in ("top_rgb", *(f"{arm}_wrist_rgb" for arm in arms)):
         result[f"observation.images.{camera}"] = {"dtype": "image", "shape": (480, 640, 3),
                                                     "names": ["height", "width", "channel"]}
@@ -1150,8 +1268,9 @@ def complete_task_label(meta):
             "completion_frame": complete}, []
 
 
-def select_complete_task_frames(meta, frames, label, arms, input_format):
-    selected, coverage = select_sft_frames(meta, frames, label, arms, input_format)
+def select_complete_task_frames(meta, frames, label, arms, input_format, *, allow_confirmed_last_frame=False):
+    selected, coverage = select_sft_frames(meta, frames, label, arms, input_format,
+        allow_confirmed_last_frame=allow_confirmed_last_frame)
     completion = completion_reference_ns(label["completion_frame"])
     begin = meta.get("_task_start_ns", meta.get("ready_at_unix_ns", meta["started_at_unix_ns"]))
     selected = [f for f in selected if f["__target_timestamp_ns__"] >= begin]
@@ -1175,7 +1294,7 @@ def select_complete_task_frames(meta, frames, label, arms, input_format):
         if max(stamps) - min(stamps) >= 40_000_000 or (future and max(future) - min(future) >= 40_000_000):
             fail("完整任务的实际来源同步偏差须 <40 ms")
     tail = len(selected) - 1
-    while tail > 0 and np.allclose(selected[tail - 1]["action"], selected[-1]["action"],
+    while tail > 0 and np.allclose(selected[tail - 1]["action"][:7 * len(arms)], selected[-1]["action"][:7 * len(arms)],
                                    rtol=0, atol=1e-5):
         tail -= 1
     stationary_ns = selected[-1]["__target_timestamp_ns__"] - selected[tail]["__target_timestamp_ns__"]
@@ -1184,17 +1303,30 @@ def select_complete_task_frames(meta, frames, label, arms, input_format):
     return selected, {**coverage, "stationary_tail_ns": stationary_ns, "scope": "complete_task"}
 
 
-def group_split(group_ids, test_percent):
+def group_split(group_ids, test_percent, explicit=None):
     """Deterministically assign complete perturbation groups to train/test."""
     groups = set(group_ids)
     if len(groups) < 2:
         fail("至少需要两个不同的 perturbation_id 场景组才能划分 train/test")
+    if explicit is not None:
+        if set(explicit)!=groups or set(explicit.values())!={'train','test'}:
+            fail('显式场景划分须覆盖且仅覆盖所有合格场景组，并同时包含 train/test')
+        return dict(explicit),sum(split=='test' for split in explicit.values())
     test_count = min(len(groups) - 1, max(1, round(len(groups) * test_percent / 100)))
     ranked = sorted(groups, key=lambda group: (hashlib.sha256(group.encode()).digest(), group))
     return {group: "test" if group in ranked[:test_count] else "train" for group in groups}, test_count
 
 
-def select_sft_frames(meta, frames, label, arms, input_format):
+def load_group_splits(path):
+    if path is None:return None
+    value=json.loads(Path(path).read_text(encoding='utf-8'))
+    if (not isinstance(value,dict) or any(not isinstance(k,str) or not k.strip() for k in value)
+            or any(not isinstance(v,str) or v not in ('train','test') for v in value.values())):
+        fail('场景划分文件必须是场景组到 train/test 的 JSON 对象')
+    return value
+
+
+def select_sft_frames(meta, frames, label, arms, input_format, *, allow_confirmed_last_frame=False):
     complete = label["completion_frame"]
     topic, timestamp = complete["source_topic"], complete["header_stamp_ns"]
     cutoff = completion_reference_ns(complete)
@@ -1207,9 +1339,22 @@ def select_sft_frames(meta, frames, label, arms, input_format):
         headers = frame.get("__action_source_header_ns__") or frame["__source_header_ns__"]
         return headers[action_topics[arm]]
     segment_index = None
+    confirmed_last_frame=False
     segmented = meta["_quality"].get("segment_extraction", False)
     if segmented:
         segment_index = meta["_completion_segment_by_header"].get(topic, {}).get(timestamp)
+        if segment_index is None and allow_confirmed_last_frame:
+            last_headers=[value for value in meta['_camera_header_stamps'].get(CAMERAS['top_rgb'],())
+                if meta.get('ready_at_unix_ns',meta['started_at_unix_ns'])<=value<=meta['stopped_at_unix_ns']]
+            reviewed=(meta.get('mode')=='task' and topic==CAMERAS['top_rgb'] and last_headers
+                and timestamp==max(last_headers) and cutoff==timestamp
+                and complete.get('annotation_origin')=='post_collection_backfill'
+                and complete.get('completion_basis')=='user_confirmed_last_recorded_top_frame')
+            if reviewed:
+                segment=next((item for item in meta['_quality']['segments']
+                    if item['valid_start_ns']<=cutoff<=item['valid_stop_ns']),None)
+                if segment is not None:
+                    segment_index=segment['segment_index'];confirmed_last_frame=True
         if segment_index is None:
             fail("完成帧不属于任何连续有效片段；其他片段不能继承成功标注")
     selected = [frame for frame in frames if max(action_stamp(frame, arm)
@@ -1221,6 +1366,7 @@ def select_sft_frames(meta, frames, label, arms, input_format):
     return selected, {"aligned_frames": len(frames), "annotated_frames": len(selected),
                       "annotation_coverage": len(selected) / len(frames),
                       "segment_index": segment_index,
+                      "confirmed_last_frame_review":confirmed_last_frame,
                       "window_count": max(0, len(selected) - ACTION_HORIZON + 1),
                       "completion_frame": {"source_topic": topic, "header_stamp_ns": timestamp}}
 
@@ -1244,6 +1390,15 @@ def convert(args):
     paths = sorted(path for path in args.input_dir.glob("episode_*") if path.is_dir())
     if not paths:
         fail("输入目录没有 episode_* 目录")
+    modes = {(json.loads((path / 'episode.json').read_text()).get('task_metadata') or {}).get(
+        'control_mode', 'position') for path in paths}
+    control_mode = getattr(args, 'control_mode', None)
+    if control_mode is None:
+        if len(modes) != 1:
+            fail('不能混合纯位置和位置/力矩 Episode；须分别导出或显式重新核验原始力矩来源')
+        control_mode = modes.pop()
+    effort_action_source = getattr(args, 'effort_action_source', None) or 'follower_next_state'
+    spec = control_spec(control_mode, arms, effort_action_source)
     if args.output_dir.exists():
         fail("输出目录已存在，拒绝覆盖")
     prepared = []
@@ -1253,6 +1408,8 @@ def convert(args):
     if success_sft and purpose != "success_sft":
         fail("--success-sft 不能与其他 --purpose 混用")
     complete_task = purpose == "complete_task"
+    allow_last=getattr(args,'allow_confirmed_last_frame',False)
+    if allow_last and not complete_task:fail('已确认最后帧策略只支持完整任务')
     if complete_task and (success_sft or getattr(args, "skills", None) or args.arm_mode != "BIMANUAL"
                           or args.input_format != "can-vector" or args.fps != 10):
         fail("complete_task 需要 BIMANUAL、can-vector、10 Hz，不能与 --success-sft/--skills 混用")
@@ -1270,6 +1427,13 @@ def convert(args):
         fail("成功 SFT 或连续片段提取必须显式指定 --max-source-skew-ms")
     if complete_task and (not 0 < source_skew_ms <= 40 or getattr(args, "max_camera_skew_ms", 40) > 40):
         fail("complete_task 的相机和总体同步阈值不得大于 40 ms")
+    audit_path=getattr(args,'audited_preflight',None)
+    audited=None
+    if audit_path:
+        if not complete_task:fail('审计预检缓存仅支持 complete_task')
+        audit=json.loads(Path(audit_path).read_text())
+        if audit.get('schema_version')!='piper_real_data_audit_v2':fail('预检审计版本无效')
+        audited={str(Path(row['source']).resolve()):row for row in audit['sources'] if row.get('kind')=='native_episode'}
     skills = set(getattr(args, "skills", None) or ())
     ids = set()
     for path in paths:
@@ -1288,9 +1452,33 @@ def convert(args):
                 excluded.append({"source": str(path.resolve()), "reasons": reasons})
                 continue
         try:
+            cached=audited.get(str(path.resolve())) if audited is not None else None
+            if audited is not None:
+                if cached is None:fail(f'{path}: 未被预检审计覆盖')
+                if not cached['eligible']:
+                    excluded.append({'source':str(path.resolve()),'reasons':cached['reasons']})
+                    continue
+                expected_thresholds={'fps':args.fps,'max_age_ms':args.max_age_ms,
+                    'max_can_skew_ms':args.max_can_skew_ms,'max_camera_gap_ms':getattr(args,'max_camera_gap_ms',100),
+                    'max_camera_skew_ms':getattr(args,'max_camera_skew_ms',40),'max_source_skew_ms':source_skew_ms}
+                if (cached.get('episode_id')!=raw_meta.get('episode_id')
+                        or cached.get('action_source')!=action_source
+                        or cached.get('thresholds')!=expected_thresholds
+                        or cached.get('completion_policy')!=(CONFIRMED_LAST_FRAME_POLICY if allow_last else None)
+                        or any(cached.get(k)!=v for k,v in spec.items())):
+                    fail('审计预检的来源、阈值或力矩契约不一致')
+                meta={**raw_meta,'_quality':cached['quality'],
+                      '_camera_profile_acceptance':cached.get('camera_source_profile'),
+                      '_source_export_acceptance':cached.get('source_export_acceptance')}
+                # 写出阶段仍逐帧重新核验原始来源及完成范围，缓存只省去重复的只读预检。
+                frames=[None]*cached['eligible_frame_count']
+                annotation_stats=cached['annotation_coverage']
+            else:
+                meta=None
             extra_frames = (label["completion_frame"]["source_topic"],) if (
                 label and label["completion_frame"]["source_topic"] not in CAMERAS.values()) else ()
-            meta, frames = read_episode(path, arms, args.fps, int(args.max_age_ms * 1e6),
+            if meta is None:
+                meta, frames = read_episode(path, arms, args.fps, int(args.max_age_ms * 1e6),
                                         int(args.jitter_ms * 1e6), input_format=args.input_format,
                                         max_can_skew_ns=int(args.max_can_skew_ms * 1e6),
                                         max_camera_gap_ns=int(getattr(args, "max_camera_gap_ms", 100) * 1e6),
@@ -1301,11 +1489,14 @@ def convert(args):
                                         gripper_space=gripper_space,
                                         extract_valid_segments=extract_segments,
                                         action_source=action_source,
+                                        control_mode=control_mode,
+                                        effort_action_source=effort_action_source,
                                         purpose=purpose,
                                         source_acceptance=source_acceptance)
-            annotation_stats = None
-            if labeled:
-                frames, annotation_stats = selector(meta, frames, label, arms, args.input_format)
+                annotation_stats = None
+                if labeled:
+                    frames, annotation_stats = selector(meta, frames, label, arms, args.input_format,
+                        allow_confirmed_last_frame=allow_last)
         except (ValueError, OSError) as error:
             if not labeled and not extract_segments:
                 raise
@@ -1316,6 +1507,8 @@ def convert(args):
             fail("episode_id 缺失或重复")
         ids.add(episode_id)
         digest = source_digest(path)
+        if cached is not None and cached.get('source_sha256')!=digest:
+            fail('预检审计来源摘要已改变或缺失，须重新审计')
         if extract_segments:
             segment_ids = sorted({frame["__segment_index__"] for frame in frames})
             candidates = [(segment, sum(frame["__segment_index__"] == segment for frame in frames))
@@ -1332,9 +1525,19 @@ def convert(args):
         fail(f"至少需要两个合格 Episode 才能划分 train/test；排除 {len(excluded)} 段")
     if complete_task and len({item[5]["task_text"] for item in prepared}) != 1:
         fail("complete_task 的所有 Episode 必须使用同一固定语言指令")
-    if labeled:
-        group_splits, test_count = group_split((item[5]["group_id"] for item in prepared), args.test_percent)
-        split_rule = (f"sha256(task_metadata.initial_conditions.perturbation_id) 排序前 "
+    episode_policy=None
+    if getattr(args,'split_by_episode',False):
+        if getattr(args,'split_groups',None):fail('Episode 随机划分不能同时指定场景组划分')
+        episode_policy=plan_episode_splits(sorted({item[8] for item in prepared}),args.split_seed,
+            args.validation_count,args.test_count)
+        split_rule=describe_episode_split(episode_policy)
+        if audit_path and audit.get('split_policy')!=episode_policy:
+            fail('转换器与预检审计的 Episode 划分计划不一致')
+    elif labeled:
+        explicit_groups=load_group_splits(getattr(args,'split_groups',None))
+        group_splits, test_count = group_split((item[5]["group_id"] for item in prepared), args.test_percent,explicit_groups)
+        split_rule = (('显式保留场景划分：'+json.dumps(group_splits,ensure_ascii=False,sort_keys=True)) if explicit_groups else
+                      f"sha256(task_metadata.initial_conditions.perturbation_id) 排序前 "
                       f"{test_count}/{len(group_splits)} 个完整场景组为 test")
     else:
         source_ids = {item[8] for item in prepared}
@@ -1348,6 +1551,7 @@ def convert(args):
                 "training_normalization": {"status": "pending_train_statistics_and_checkpoint_binding",
                                            "verified": False, "required_source_split": "train"},
                 "purpose": purpose,
+                'preflight_audit':({'path':str(Path(audit_path).resolve()),'sha256':hashlib.sha256(Path(audit_path).read_bytes()).hexdigest()} if audit_path else None),
                 "extract_valid_segments": extract_segments,
                 "action_horizon": ACTION_HORIZON if extract_segments or complete_task else None,
                 "max_source_skew_ms": source_skew_ms,
@@ -1362,27 +1566,31 @@ def convert(args):
                                      else "joint_state_grid"),
                 "arm_mode": args.arm_mode, "input_format": args.input_format,
                 "joint_names": [f"{arm}.{joint}" for arm in arms for joint in JOINTS],
-                "state_unit": "rad (joint1..6), m (gripper)", "action_space": "absolute_joint_position_7",
+                "state_unit": "rad (joint1..6), m (gripper)" + (", N·m (gripper_effort)" if control_mode == 'position_effort' else ''),
+                **spec,
                 "gripper_space": gripper_space,
                 "gripper_calibration_applied": bool(gripper_calibration is not None
                                                     and gripper_space == "zero-corrected"),
                 "gripper_values_clipped": bool(gripper_calibration is not None
                                                and gripper_space == "zero-corrected"),
                 "split_rule": split_rule,
+                "split_policy": episode_policy,
+                "completion_policy":CONFIRMED_LAST_FRAME_POLICY if allow_last else None,
                 "gripper_calibration": ({"path": str(calibration_path.resolve()),
                     "sha256": hashlib.sha256(calibration_path.read_bytes()).hexdigest(),
                     "settings": gripper_calibration} if gripper_calibration else None),
                 "episodes": [], "excluded_episodes": excluded}
     timestamps_file = (args.output_dir / "source_timestamps.jsonl").open("w", encoding="utf-8")
-    for split in ("train", "test"):
+    for split in (("train", "validation", "test") if episode_policy else ("train", "test")):
         repo_id = f"{args.repo_id}_{split}"
         dataset = LeRobotDataset.create(repo_id=repo_id, fps=args.fps,
-                                        features=features(arms), root=args.output_dir / split,
-                                        robot_type="piper", use_videos=False)
+                                        features=features(arms, control_mode, effort_action_source), root=args.output_dir / split,
+                                        robot_type="piper", use_videos=False,
+                                        image_writer_threads=getattr(args,'image_writer_threads',0))
         expected_episodes = expected_frames = 0
         for path, meta, count, episode_id, digest, label, annotation_stats, segment_index, source_id in prepared:
-            assigned = group_splits[label["group_id"]] if labeled else (
-                "test" if source_id in test_ids else "train")
+            assigned = (episode_policy['assignments'][source_id] if episode_policy else
+                group_splits[label["group_id"]] if labeled else "test" if source_id in test_ids else "train")
             if assigned != split:
                 continue
             with tempfile.TemporaryDirectory(prefix="piper-rgb-") as temporary:
@@ -1399,10 +1607,13 @@ def convert(args):
                                          gripper_space=gripper_space,
                                          extract_valid_segments=extract_segments,
                                          action_source=action_source,
+                                         control_mode=control_mode,
+                                         effort_action_source=effort_action_source,
                                          purpose=purpose,
                                          source_acceptance=source_acceptance)
                 if labeled:
-                    frames, _ = selector(written_meta, frames, label, arms, args.input_format)
+                    frames, _ = selector(written_meta, frames, label, arms, args.input_format,
+                        allow_confirmed_last_frame=allow_last)
                 if extract_segments:
                     frames = [frame for frame in frames if frame["__segment_index__"] == segment_index]
                 if len(frames) != count:
@@ -1424,6 +1635,7 @@ def convert(args):
                                                       "action_source_can_stamps_ns": frame.pop("__action_source_can_stamps_ns__", None),
                                                       "action_source_vector_quality": frame.pop("__action_source_vector_quality__", None),
                                                       "hold": frame.pop("__hold__", None),
+                                                      "gripper_effort": frame.pop('__effort_provenance__', None),
                                                       "alignment": frame.pop("__alignment__", None)},
                                                      ensure_ascii=False) + "\n")
                     for key, value in frame.items():
@@ -1463,13 +1675,13 @@ def convert(args):
         if check.meta.total_episodes != expected_episodes or len(check) != expected_frames:
             fail(f"{split}: LeRobot 回读 Episode 或帧数不匹配")
         sample = check[0]
-        if (tuple(sample["action"].shape) != (7 * len(arms),)
+        if (tuple(sample["action"].shape) != (spec['state_action_dim'],)
                 or tuple(sample["observation.images.top_rgb"].shape) != (3, 480, 640)):
             fail(f"{split}: LeRobot 回读特征维度不匹配")
-        if complete_task and (tuple(sample["observation.state"].shape) != (14,)
+        if complete_task and (tuple(sample["observation.state"].shape) != (spec['state_action_dim'],)
                 or any(tuple(sample[f"observation.images.{camera}"].shape) != (3, 480, 640)
                        for camera in CAMERAS)):
-            fail(f"{split}: 完整任务 LeRobot 回读须为 14 维状态、三相机")
+            fail(f"{split}: 完整任务 LeRobot 回读须为 {spec['state_action_dim']} 维状态、三相机")
     timestamps_file.close()
     (args.output_dir / "conversion_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"output": str(args.output_dir), "episodes": len(prepared),
@@ -1483,6 +1695,18 @@ def main():
     parser.add_argument("--repo-id", required=True)
     parser.add_argument("--arm-mode", choices=("LEFT", "RIGHT", "BIMANUAL"), required=True)
     parser.add_argument("--input-format", choices=("joint-state", "can-vector"), required=True)
+    parser.add_argument('--control-mode', choices=CONTROL_MODES,
+                        help='默认按 Episode 元数据选择；position_effort 提取原始 CAN 力矩，未知标签使用 action_mask 排除')
+    parser.add_argument('--effort-action-source', choices=EFFORT_SOURCES, default='follower_next_state',
+                        help='默认从臂下一时刻有符号实测力矩；command 显式复现下发设定标签')
+    parser.add_argument('--split-groups',type=Path,help='显式场景组划分 JSON，须完整覆盖场景组；用于续训保留既有留出组')
+    parser.add_argument('--split-by-episode',action='store_true',help='按源 Episode 随机划分 train/validation/test，场景标识保留原值')
+    parser.add_argument('--split-seed',type=int,default=20261130)
+    parser.add_argument('--validation-count',type=int,default=3,help='Episode 随机划分的验证条数')
+    parser.add_argument('--test-count',type=int,default=3,help='Episode 随机划分的测试条数')
+    parser.add_argument('--allow-confirmed-last-frame',action='store_true',help='将用户已确认的末帧仅作完成标签，仍要求其位于连续有效来源段内；不将未同步图像作为训练帧')
+    parser.add_argument('--audited-preflight',type=Path,help='复用同来源同阈值审计的预检结果；写出时仍重新逐帧核验')
+    parser.add_argument('--image-writer-threads',type=int,default=0,help='并行无损图像写入线程数，默认0')
     parser.add_argument("--action-source", choices=tuple(ACTION_PROVENANCE), default="master_target",
                         help="master_target：主臂绝对目标；follower_next_state：从臂反馈 t+1 作为动作")
     parser.add_argument("--gripper-calibration", type=Path,
@@ -1503,7 +1727,7 @@ def main():
                         help="成功 SFT 必填；每帧 RGB、状态、示教目标 Header 的最大总体跨度")
     parser.add_argument("--success-sft", action="store_true", help="仅导出 v2 已核验成功的原子技能 Episode")
     parser.add_argument("--purpose", choices=("legacy_unlabeled", "success_sft", "complete_task"),
-                        help="complete_task：独立完整任务门禁，14 维、三相机、10 Hz")
+                        help="complete_task：完整任务门禁，三相机、10 Hz；双臂纯位置 14 维、位置/力矩 16 维")
     parser.add_argument("--skills", nargs="+", choices=SKILLS, help="仅导出所列原子技能")
     parser.add_argument("--test-percent", type=int, default=20)
     args = parser.parse_args()

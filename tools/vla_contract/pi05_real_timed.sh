@@ -13,6 +13,8 @@ fi
 if ! awk -v w="$wall_timeout" -v d="$duration" 'BEGIN{exit !(w>=d+90)}'; then
   echo '总超时必须至少比运动时长多 90 秒，以覆盖权重加载、预热和控制预备。' >&2; exit 2
 fi
+if (($#)); then shift; fi
+if (($#)); then shift; fi
 export PATH=/usr/bin:/bin:/home/mips/.local/bin
 export PYTHONPATH="$task_root/src/piper:$task_root/tools/vla_contract"
 runtime="$task_root/.offline/real_17999_runtime"
@@ -40,4 +42,4 @@ export HF_DATASETS_OFFLINE=1
 export WANDB_MODE=disabled
 stamp="$(TZ=Asia/Shanghai /usr/bin/date +%Y%m%d_%H%M%S)"
 output="$task_root/.offline/real9999/timed_${stamp}"
-exec /usr/bin/timeout --signal=TERM --kill-after=3s "${wall_timeout}s" "$runtime/venv/bin/python" -u "$task_root/tools/vla_contract/run_pi05_real_timed.py" --output-dir "$output" --profile "$task_root/config/pi05_checkpoint9999_runtime.json" --duration-seconds "$duration"
+exec /usr/bin/timeout --signal=TERM --kill-after=3s "${wall_timeout}s" "$runtime/venv/bin/python" -u "$task_root/tools/vla_contract/run_pi05_real_timed.py" --output-dir "$output" --profile "$task_root/config/pi05_checkpoint9999_runtime.json" --duration-seconds "$duration" "$@"

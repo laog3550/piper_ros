@@ -29,6 +29,8 @@
     "/camera_top/D455/color/image_raw": 30
   },
   "action_source": "follower_next_state",
+  "control_mode": "position_effort",
+  "effort_action_source": "follower_next_state",
   "max_camera_skew_ms": 40,
   "max_source_skew_ms": 40,
   "teleoperation": {

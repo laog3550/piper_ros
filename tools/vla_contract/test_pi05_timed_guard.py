@@ -3,10 +3,36 @@ import unittest
 import json
 from pathlib import Path
 import tempfile
+from unittest.mock import patch
 import numpy as np
 from pi05_chunk_guard import LOWER,UPPER,JOINTS,GRIPPERS,RAW_CLOSED,ActionValidationError,validate,gripper_command_counts
-from pi05_timed_guard import ROOT,project,validate_packet,effective_limits,load_guard,state_deviation_limit_deg
+from pi05_timed_guard import ROOT,project,validate_packet,effective_limits,load_guard,state_deviation_limit_deg,publish_request_if_fresh
+from pi05_async_inference import PendingChunk,fresh_for_handoff
 from compute_pi05_motion_bounds import episode_statistics
+
+class RequestPublicationTests(unittest.TestCase):
+    def test_205ms_delay_after_write_cannot_publish_expired_request(self):
+        now=[215_000_000]
+        pending=PendingChunk(prediction=None,observation=None,observation_path='',
+            captured={'oldest_source_monotonic_ns':0},frame_sequence=254,
+            inference_started_ns=0,inference_finished_ns=1,inference_ms=107.,
+            inference_finished_monotonic_ns=215_000_000)
+        is_fresh=lambda:fresh_for_handoff(pending,0,now_monotonic_ns=now[0])
+        self.assertTrue(is_fresh())
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'request.json';path.write_text(json.dumps({'sequence':223}))
+            original=Path.write_text
+            def delayed_write(path,*args,**kwargs):
+                written=original(path,*args,**kwargs)
+                now[0]+=205_000_000
+                return written
+            with patch.object(Path,'write_text',delayed_write):
+                self.assertFalse(publish_request_if_fresh(path,{'sequence':224},is_fresh=is_fresh))
+            self.assertEqual(json.loads(path.read_text()),{'sequence':223})
+            self.assertFalse(path.with_suffix('.tmp.json').exists())
+            # 下一次仍可使用未提交的序号，不覆盖或发送过期结果。
+            self.assertTrue(publish_request_if_fresh(path,{'sequence':224},is_fresh=lambda:True))
+            self.assertEqual(json.loads(path.read_text()),{'sequence':224})
 
 class ProjectionTests(unittest.TestCase):
     def setUp(self):
@@ -85,13 +111,15 @@ class DatasetGateTests(unittest.TestCase):
         for field,value in [('joint_velocity_deg_s',self.guard['joint_velocity_deg_s']+1),
                             ('joint_velocity_scale',0.25),('chunk_transition_seconds',0.6),
                             ('command_limit_margin_deg',0.6),('feedback_limit_tolerance_deg',-0.1),
+                            ('joint_limit_margins_deg',[.2]*5),('joint_limit_margins_deg',[.1]*6),
+                            ('joint_limit_margins_deg',[.2,.2,.2,.2,5.01,.2]),
                             ('gripper_projection_margin_mm',1000),('motion_statistics',{'path':self.guard['motion_statistics']['path'],'sha256':'0'*64})]:
             with self.subTest(field=field),tempfile.TemporaryDirectory(dir=ROOT/'.offline') as directory:
                 altered=dict(self.guard);altered[field]=value
                 path=Path(directory)/'guard.json';path.write_text(json.dumps(altered))
                 with self.assertRaises(ValueError):load_guard(path)
 
-    def test_v4_halves_only_the_joint_velocity_cap(self):
+    def test_v4_keeps_motion_statistics_and_adds_joint5_inner_margin(self):
         v4=self.guard
         v3,_=load_guard(ROOT/'config/pi05_timed_guard.v3.json')
         self.assertEqual(v4['schema_version'],'piper_timed_guard/4')
@@ -100,6 +128,7 @@ class DatasetGateTests(unittest.TestCase):
         self.assertEqual(v4['chunk_transition_seconds'],0.3)
         self.assertEqual(v4['command_limit_margin_deg'],0.2)
         self.assertEqual(v4['feedback_limit_tolerance_deg'],0.2)
+        self.assertEqual(v4['joint_limit_margins_deg'],[.2,.2,.2,.2,2.5,.2])
         for key in ('gripper_velocity_mm_s','joint_excursion_deg','gripper_excursion_mm',
                     'projection_margin_deg','gripper_projection_margin_mm',
                     'state_deviation_deg','tracking_deviation_deg'):

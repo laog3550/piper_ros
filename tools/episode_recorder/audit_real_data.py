@@ -10,12 +10,14 @@ import struct
 
 import yaml
 from camera_source_profile import episode_profile_acceptance
+from collection_contract import CONTROL_MODES, EFFORT_SOURCES, control_spec, recorded_effort_source
+from piper_episode_splits import plan_episode_splits,describe_episode_split
 
-from to_lerobot import (CAN_ACTIONS, CAN_STATES, ACTIONS, STATES, group_split, read_episode,
+from to_lerobot import (CAN_ACTIONS, CAN_STATES, ACTIONS, STATES, group_split, load_group_splits, source_digest, read_episode,
                         DOWNSTREAM_TRAINING_CHECKS, load_gripper_calibration, load_source_acceptance,
                         normalization_status, source_acceptance_for_episode, training_contract_reasons,
                         select_sft_frames, sft_label, complete_task_label, select_complete_task_frames,
-                        episode_language_instruction, TYPESTORE)
+                        episode_language_instruction, TYPESTORE,CONFIRMED_LAST_FRAME_POLICY)
 
 CAMERAS = {"top_rgb": "/camera_top/D455/color/image_raw",
            "left_wrist_rgb": "/camera_wrist_left/color/image_raw",
@@ -107,17 +109,27 @@ def raw_can_bag_delay(bag_dir):
 def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
                  max_camera_gap_ms=100, max_camera_skew_ms=30, max_source_skew_ms=None,
                  gripper_calibration=None, extract_valid_segments=False, source_acceptance=None,
-                 action_source="master_target", purpose="success_sft"):
+                 action_source="master_target", purpose="success_sft", control_mode=None, effort_action_source=None,
+                 allow_confirmed_last_frame=False):
+    episode_path=Path(episode_path).resolve()
     meta = json.loads((episode_path / "episode.json").read_text(encoding="utf-8"))
     info, counts = bag_info(episode_path / "bag" / "metadata.yaml")
     fields = meta.get("task_metadata") or {}
     if not isinstance(fields, dict):
         fields = {}
+    control_mode = fields.get('control_mode', 'position') if control_mode is None else control_mode
+    effort_action_source = recorded_effort_source(fields) if effort_action_source is None else effort_action_source
+    schema_error = None
+    try:
+        spec = control_spec(control_mode, ('left', 'right') if fields.get('arm_mode') == 'BIMANUAL'
+                            else (fields.get('arm_mode', 'LEFT').lower(),),effort_action_source)
+    except ValueError as error:
+        schema_error, spec = str(error), {}
     try:
         instruction = episode_language_instruction(meta)
     except ValueError:
         instruction = None
-    reasons = []
+    reasons = [schema_error] if schema_error else []
     if meta.get("state") != "saved":
         reasons.append("Episode 尚未保存完成")
     acceptance = None
@@ -191,6 +203,8 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
                     extract_valid_segments=extract_valid_segments and input_format == "can-vector",
                     require_training_contract=not (extract_valid_segments and input_format == "can-vector"),
                     action_source=action_source, source_acceptance=source_acceptance,
+                    control_mode=control_mode,
+                    effort_action_source=effort_action_source,
                     purpose=purpose, gripper_space="raw" if complete_task else "zero-corrected")
                 aligned_frames = len(frames)
                 quality = validated["_quality"]
@@ -201,7 +215,8 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
                     reasons.append("没有满足 16 步窗口的连续有效片段")
                 if label is not None:
                     selector = select_complete_task_frames if complete_task else select_sft_frames
-                    selected, coverage = selector(validated, frames, label, list(arms), input_format)
+                    selected, coverage = selector(validated, frames, label, list(arms), input_format,
+                        allow_confirmed_last_frame=allow_confirmed_last_frame)
                     annotated_frames = len(selected)
                     quality = {**quality, **coverage}
             except (ValueError, OSError) as error:
@@ -225,6 +240,8 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
         "group_id": label["group_id"] if label else None,
         "task_text": label["task_text"] if label else instruction,
         "input_format": input_format, "action_source": action_source,
+        'source_sha256':source_digest(episode_path) if not reasons else None,
+        **(spec if control_mode == 'position_effort' else {}),
         "thresholds": {"fps": fps, "max_age_ms": max_age_ms,
                        "max_can_skew_ms": max_can_skew_ms,
                        "max_camera_gap_ms": max_camera_gap_ms,
@@ -243,6 +260,7 @@ def audit_native(episode_path, fps=10, max_age_ms=100, max_can_skew_ms=30,
             fields.get("collection_contract_checks") or {}).items() if key in DOWNSTREAM_TRAINING_CHECKS}
             if isinstance(fields.get("collection_contract_checks", {}), dict) else {},
         "eligible": not reasons, "reasons": reasons,
+        "completion_policy":CONFIRMED_LAST_FRAME_POLICY if allow_confirmed_last_frame else None,
     }
 
 
@@ -253,6 +271,10 @@ def main():
     parser.add_argument("--purpose", choices=("success_sft", "complete_task"), default="success_sft",
                         help="完整任务使用 complete_task；默认保持原子技能门禁")
     parser.add_argument("--output", type=Path)
+    parser.add_argument('--control-mode', choices=CONTROL_MODES,
+                        help='默认按 Episode 声明；显式 position_effort 可审计旧袋中的原始力矩来源')
+    parser.add_argument('--effort-action-source', choices=EFFORT_SOURCES,
+                        help='显式选择从臂下一时刻反馈标签或旧版指令设定标签')
     parser.add_argument("--gripper-calibration", type=Path,
                         help="can-vector 的左右主从及夹爪零点映射配置")
     parser.add_argument("--source-acceptance", type=Path,
@@ -270,6 +292,12 @@ def main():
     parser.add_argument("--max-source-skew-ms", type=float,
                         help="成功 SFT 审计必填；RGB、状态、示教目标 Header 的最大总体跨度")
     parser.add_argument("--test-percent", type=int, default=20)
+    parser.add_argument('--split-groups',type=Path,help='与转换器一致的显式场景组划分 JSON')
+    parser.add_argument('--split-by-episode',action='store_true',help='按源 Episode 随机划分 train/validation/test')
+    parser.add_argument('--split-seed',type=int,default=20261130)
+    parser.add_argument('--validation-count',type=int,default=3)
+    parser.add_argument('--test-count',type=int,default=3)
+    parser.add_argument('--allow-confirmed-last-frame',action='store_true',help='仅把用户确认的末帧用作完成标签，训练帧仍逐项通过来源门禁')
     args = parser.parse_args()
     if (args.fps <= 0 or not 0 < args.test_percent < 100
             or min(args.max_age_ms, args.max_can_skew_ms,
@@ -287,11 +315,14 @@ def main():
             if not (path.parent / "episode.json").exists()
             and not (path.parent.parent / "episode.json").exists()]
     if args.episode_root:
-        rows += [audit_native(path.parent, args.fps, args.max_age_ms, args.max_can_skew_ms,
+        episode_files={p.resolve():p for p in [*args.episode_root.rglob('episode.json'),
+            *(p/'episode.json' for p in args.episode_root.glob('episode_*') if (p/'episode.json').is_file())]}
+        rows += [audit_native(path.parent.resolve(), args.fps, args.max_age_ms, args.max_can_skew_ms,
                               args.max_camera_gap_ms, args.max_camera_skew_ms,
                               args.max_source_skew_ms, gripper_calibration, args.extract_valid_segments,
-                              source_acceptance, args.action_source, args.purpose)
-                 for path in sorted(args.episode_root.rglob("episode.json"))
+                              source_acceptance, args.action_source, args.purpose, args.control_mode, args.effort_action_source,
+                              args.allow_confirmed_last_frame)
+                 for path in sorted(episode_files.values())
                  if (path.parent / "bag" / "metadata.yaml").exists()]
     eligible = [row for row in rows if row["eligible"]]
     if args.purpose == "complete_task" and len({row["task_text"] for row in eligible}) > 1:
@@ -300,9 +331,17 @@ def main():
             row["eligible_frame_count"] = 0
             row["reasons"].append("完整任务批次语言指令不固定")
         eligible = []
-    split_ready = len({row["group_id"] for row in eligible}) >= 2
-    if split_ready:
-        group_splits, _ = group_split((row["group_id"] for row in eligible), args.test_percent)
+    episode_policy=None
+    if args.split_by_episode:
+        if args.split_groups:parser.error('Episode 随机划分不能同时指定场景组划分')
+        split_ready=len(eligible)>args.validation_count+args.test_count and min(args.validation_count,args.test_count)>0
+        if split_ready:
+            episode_policy=plan_episode_splits([r['episode_id'] for r in eligible],args.split_seed,
+                args.validation_count,args.test_count)
+            for row in eligible:row['suggested_split']=episode_policy['assignments'][row['episode_id']]
+    else:split_ready = len({row["group_id"] for row in eligible}) >= 2
+    if split_ready and not args.split_by_episode:
+        group_splits, _ = group_split((row["group_id"] for row in eligible), args.test_percent,load_group_splits(args.split_groups))
         for row in eligible:
             row["suggested_split"] = group_splits[row["group_id"]]
     skills = {skill: sum(row.get("skill_id") == skill for row in eligible)
@@ -315,10 +354,14 @@ def main():
         "candidate_segment_count": sum(row.get("candidate_segment_count", 0) for row in rows),
         "candidate_frame_count": sum(row.get("candidate_frame_count", 0) for row in rows),
         "split_ready": split_ready,
-        "split_blocker": None if split_ready else "至少需要两个不同的 perturbation_id 场景组",
-        "split_rule": "sha256(task_metadata.initial_conditions.perturbation_id) 按完整场景组划分",
+        "split_blocker": None if split_ready else ('合格 Episode 数量不足以划分三个集合' if args.split_by_episode else "至少需要两个不同的 perturbation_id 场景组"),
+        "split_policy":episode_policy,
+        "completion_policy":CONFIRMED_LAST_FRAME_POLICY if args.allow_confirmed_last_frame else None,
+        "split_rule": describe_episode_split(episode_policy) if episode_policy else ("显式保留场景划分："+json.dumps(load_group_splits(args.split_groups),ensure_ascii=False,sort_keys=True)
+                       if args.split_groups else "sha256(task_metadata.initial_conditions.perturbation_id) 按完整场景组划分"),
         "train_episode_count": sum(row.get("suggested_split") == "train" for row in eligible),
         "test_episode_count": sum(row.get("suggested_split") == "test" for row in eligible),
+        "validation_episode_count": sum(row.get("suggested_split") == "validation" for row in eligible),
         "skill_coverage": skills,
         "note": "eligible 仅表示源数据通过 SFT 导出筛选；候选帧不得作为已验收训练帧。训练归一化统计与 checkpoint 绑定另行验收。",
     }

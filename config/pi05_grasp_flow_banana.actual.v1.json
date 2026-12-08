@@ -1,0 +1,51 @@
+{
+  "schema_version": "piper_grasp_flow/1",
+  "reviewed": false,
+  "require_site_verification": true,
+  "task_phase": "banana_first_pick_and_place",
+  "side": "left",
+  "release_mode": "air_drop_into_box",
+  "contact_profile_sha256": "2d4dcb48dbfdc540952773b7d62f04f410c35c04ff7f4ede521d02315c8a92ce",
+  "approach_mm": 1.0,
+  "open_margin_mm": 1.0,
+  "stable_seconds": 0.5,
+  "stable_opening_span_mm": 0.2,
+  "acquire_timeout_seconds": 20.0,
+  "resume_timeout_seconds": 1.5,
+  "release_opening_delta_mm": 3.0,
+  "release_confirm_seconds": 0.3,
+  "release_joint_bounds_rad": {
+    "lower": [
+      -0.6386159733047252,
+      1.781160861537773,
+      -1.450665314380127,
+      -0.14027211198278425,
+      1.1555650444529257,
+      0.16727235551113653
+    ],
+    "upper": [
+      -0.568802803224952,
+      1.8509740316175463,
+      -1.3808521443003539,
+      -0.07045894190301108,
+      1.2253782145326988,
+      0.23708552559090973
+    ]
+  },
+  "说明": "实际抓取部位标定及当前空中释放单点已核验；当前局部区域不覆盖原训练示教的95个释放附近姿态，暂不授予原checkpoint连续推理启用资格。reviewed保持false，等待与模型释放姿态兼容的现场核验；不自动扩大区域。",
+  "site_id": "banana_actual_20261207",
+  "site_verification": {
+    "path": "/home/mips/piper_ros/.offline/grasp_setup_20261207_v1/air_release_verification.json",
+    "sha256": "537c86cfc3eae3d881be7523466c79aca182111829ebbe12cc122f33ba7f84d9"
+  },
+  "site_release_verified": true,
+  "deployment_readiness": {
+    "status": "awaiting_model_release_pose_compatibility",
+    "coverage_report": {
+      "path": "/home/mips/piper_ros/.offline/grasp_setup_20261207_v1/actual_release_dataset_coverage.json",
+      "sha256": "f7f3bded8b87c7afcf02b406471dbc73bcbcc3fb65581776cad09367f14a458b"
+    },
+    "training_pose_rows_inside": 0,
+    "training_pose_rows_total": 95
+  }
+}

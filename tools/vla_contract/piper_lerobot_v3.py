@@ -1,10 +1,18 @@
 """Piper 的 LeRobot v3 读取适配：动作窗口查询只解码实际请求的列。"""
 
 import torch
+from pathlib import Path
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 
 class PiperLeRobotDataset(LeRobotDataset):
+    def __init__(self, repo_id, root=None, *args, **kwargs):
+        if root is None:
+            from lerobot.datasets import lerobot_dataset
+            root=Path(lerobot_dataset.HF_LEROBOT_HOME)/repo_id
+        # 临时 repo 别名指向同一数据时共用 Arrow 缓存，避免重复解码/复制整套图像。
+        super().__init__(repo_id,Path(root).expanduser().resolve(),*args,**kwargs)
+
     def _query_hf_dataset(self, query_indices):
         # HF custom transforms keep all columns even for dataset[key][indices].
         # Project the Arrow dataset before indexing to avoid decoding unrelated images.

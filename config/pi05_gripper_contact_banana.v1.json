@@ -1,0 +1,32 @@
+{
+  "schema_version": "piper_gripper_contact_assist/1",
+  "position_coordinate_schema": "piper_model_raw_can_opening/1",
+  "model_closed_reference_m": [
+    -0.0018,
+    -0.0011
+  ],
+  "sides": {
+    "left": {
+      "closing_sign": -1,
+      "command_effort_nm": 1.0,
+      "baseline_effort_nm": -0.07200000000000001,
+      "contact_delta_nm": 0.15,
+      "deadband_nm": 0.05399999999999999,
+      "max_effort_delta_nm": 0.311,
+      "min_command_mm": 41.699999999999996,
+      "max_command_mm": 42.699999999999996,
+      "contact_opening_mm": 42.699999999999996,
+      "max_correction_mm": 1.0,
+      "speed_mm_s": 0.5,
+      "gain_mm_s_per_nm": 0.8038585209003215,
+      "contact_settle_seconds": 0.3
+    }
+  },
+  "evidence": {
+    "left": {
+      "path": "/home/mips/piper_ros/.offline/gripper_contact_20261201_150609/result.json",
+      "sha256": "6484854be76f032dd9f62f8b233f0288f93bea3ae9e2c284b8621e8225e537e7"
+    }
+  },
+  "说明": "辅助位置调节只在实测接触开口范围内生效；不修改模型力矩目标，不代表物体识别或抓取成功。"
+}

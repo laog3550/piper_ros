@@ -7,12 +7,26 @@ import subprocess
 import sys
 
 ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/'tools'))
+from piper_control_schema import control_spec, recorded_effort_source
+
+
+def runtime_control_spec(profile, control=None):
+    spec=control_spec(profile.get('control_mode','position'),
+                      effort_action_source=recorded_effort_source(profile))
+    if control is not None:
+        if control.measured != (spec['control_mode']=='position_effort'):
+            raise ValueError('权重控制模式与执行模式不一致；16维从臂力矩模型须显式启用反馈控制')
+        if control.measured and spec['effort_action_source']!='follower_next_state':
+            raise ValueError('实测力矩反馈控制仅接收 follower_next_state 标签训练的权重')
+    return spec
 
 
 def load_policy(profile_path=ROOT/'config/pi05_checkpoint17999_runtime.json',*,progress=None):
     def notify(stage,**details):
         if progress is not None:progress(stage,**details)
     profile=json.loads(Path(profile_path).read_text())
+    spec=runtime_control_spec(profile)
     checkpoint=Path(profile['checkpoint']).resolve()
     source=Path(profile['openpi_root']).resolve()
     if 'tjp' in str(checkpoint) or 'tjp' in str(source) or not source.is_relative_to(ROOT):
@@ -55,19 +69,21 @@ def load_policy(profile_path=ROOT/'config/pi05_checkpoint17999_runtime.json',*,p
     stats=normalize.load((checkpoint/profile['normalization']).parent)
     if set(stats)!= {'state','actions'}:raise ValueError('归一化键不匹配')
     for value in stats.values():
-        if any(np.asarray(getattr(value,k)).shape!=(14,) for k in ('mean','std','q01','q99')):
-            raise ValueError('归一化维度不是双臂十四维')
+        if any(np.asarray(getattr(value,k)).shape!=(spec['state_action_dim'],) for k in ('mean','std','q01','q99')):
+            raise ValueError('归一化维度与权重的控制契约不一致')
     notify('restoring_model_parameters',device=str(jax.devices()[0]))
     params=model_api.restore_params(checkpoint/'params',dtype=None)
     notify('creating_model')
     model=config.load(params,remove_extra_params=False)
     model.eval()
     notify('creating_policy_transforms')
+    adapter_args={'gripper_space':'raw','control_mode':spec['control_mode'],
+                  'effort_action_source':recorded_effort_source(spec)}
     policy=Policy(model,
-        transforms=[PiperInputs('bimanual',gripper_space='raw'),transforms.Normalize(stats,use_quantiles=True),
+        transforms=[PiperInputs('bimanual',**adapter_args),transforms.Normalize(stats,use_quantiles=True),
                     transforms.InjectDefaultPrompt(None),transforms.ResizeImages(224,224),
                     transforms.TokenizePrompt(PaligemmaTokenizer(config.max_token_len),discrete_state_input=True),
                     transforms.PadStatesAndActions(config.action_dim)],
-        output_transforms=[transforms.Unnormalize(stats,use_quantiles=True),PiperOutputs('bimanual',gripper_space='raw')],
-        sample_kwargs={'num_steps':10},metadata={'checkpoint':str(checkpoint),'arm_mode':'BIMANUAL','gripper_space':'raw'})
+        output_transforms=[transforms.Unnormalize(stats,use_quantiles=True),PiperOutputs('bimanual',**adapter_args)],
+        sample_kwargs={'num_steps':10},metadata={'checkpoint':str(checkpoint),'arm_mode':'BIMANUAL','gripper_space':'raw',**spec})
     return policy,profile

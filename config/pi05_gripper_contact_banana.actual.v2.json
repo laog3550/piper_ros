@@ -1,0 +1,131 @@
+{
+  "schema_version": "piper_gripper_contact_assist/1",
+  "position_coordinate_schema": "piper_model_raw_can_opening/1",
+  "model_closed_reference_m": [
+    -0.0018,
+    -0.0011
+  ],
+  "sides": {
+    "left": {
+      "closing_sign": -1,
+      "command_effort_nm": 1.0,
+      "baseline_effort_nm": -0.074,
+      "contact_delta_nm": 0.15,
+      "deadband_nm": 0.027999999999999997,
+      "max_effort_delta_nm": 0.969,
+      "min_command_mm": 37.9,
+      "max_command_mm": 42.1,
+      "contact_opening_mm": 42.1,
+      "max_correction_mm": 4.0,
+      "speed_mm_s": 0.5,
+      "gain_mm_s_per_nm": 0.2579979360165119,
+      "contact_settle_seconds": 0.3
+    }
+  },
+  "evidence": {
+    "left": {
+      "path": "/home/mips/piper_ros/.offline/grasp_setup_20261207_v1/contact_repeatability_review.json",
+      "sha256": "959692892e334927cb07b092401d4ceb1dce1fe2ad2fb9d29083b4f08de822bb"
+    }
+  },
+  "说明": "硬质假香蕉实际部位的重复静态负载响应标定，来源与视频均绑定摘要；不证明物体识别、几何精度或抓取成功。",
+  "response_curves": {
+    "left": [
+      {
+        "command_mm": 41.5,
+        "effort_nm": -0.249,
+        "opening_mm": 42.1
+      },
+      {
+        "command_mm": 41.300000000000004,
+        "effort_nm": -0.306,
+        "opening_mm": 42.1
+      },
+      {
+        "command_mm": 41.1,
+        "effort_nm": -0.34700000000000003,
+        "opening_mm": 42.1
+      },
+      {
+        "command_mm": 40.9,
+        "effort_nm": -0.3695,
+        "opening_mm": 41.9
+      },
+      {
+        "command_mm": 40.7,
+        "effort_nm": -0.41550000000000004,
+        "opening_mm": 41.9
+      },
+      {
+        "command_mm": 40.5,
+        "effort_nm": -0.456,
+        "opening_mm": 41.8
+      },
+      {
+        "command_mm": 40.300000000000004,
+        "effort_nm": -0.511,
+        "opening_mm": 41.8
+      },
+      {
+        "command_mm": 40.1,
+        "effort_nm": -0.5740000000000001,
+        "opening_mm": 41.8
+      },
+      {
+        "command_mm": 39.9,
+        "effort_nm": -0.624,
+        "opening_mm": 41.7
+      },
+      {
+        "command_mm": 39.7,
+        "effort_nm": -0.674,
+        "opening_mm": 41.7
+      },
+      {
+        "command_mm": 39.5,
+        "effort_nm": -0.683,
+        "opening_mm": 41.49999999999999
+      },
+      {
+        "command_mm": 39.300000000000004,
+        "effort_nm": -0.714,
+        "opening_mm": 41.4
+      },
+      {
+        "command_mm": 39.1,
+        "effort_nm": -0.77,
+        "opening_mm": 41.4
+      },
+      {
+        "command_mm": 38.9,
+        "effort_nm": -0.8230000000000001,
+        "opening_mm": 41.3
+      },
+      {
+        "command_mm": 38.7,
+        "effort_nm": -0.889,
+        "opening_mm": 41.3
+      },
+      {
+        "command_mm": 38.5,
+        "effort_nm": -0.9470000000000001,
+        "opening_mm": 41.3
+      },
+      {
+        "command_mm": 38.300000000000004,
+        "effort_nm": -0.993,
+        "opening_mm": 41.3
+      },
+      {
+        "command_mm": 38.1,
+        "effort_nm": -1.01,
+        "opening_mm": 41.2
+      },
+      {
+        "command_mm": 37.9,
+        "effort_nm": -1.043,
+        "opening_mm": 41.099999999999994
+      }
+    ]
+  }
+}

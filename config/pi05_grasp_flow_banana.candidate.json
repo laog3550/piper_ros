@@ -1,0 +1,43 @@
+{
+  "schema_version": "piper_grasp_flow/1",
+  "reviewed": false,
+  "require_site_verification": true,
+  "task_phase": "banana_first_pick_and_place",
+  "side": "left",
+  "release_mode": "air_drop_into_box",
+  "contact_profile_sha256": "b74cfb7bb75fefe7c67abfdbb05a89c5244f22d01ab512335519d4f4af397fbd",
+  "approach_mm": 1.0,
+  "open_margin_mm": 1.0,
+  "stable_seconds": 0.5,
+  "stable_opening_span_mm": 0.2,
+  "acquire_timeout_seconds": 20.0,
+  "resume_timeout_seconds": 1.5,
+  "release_opening_delta_mm": 3.0,
+  "release_confirm_seconds": 0.3,
+  "release_joint_bounds_rad": {
+    "lower": [
+      -0.9370498250148622,
+      1.9015885998584898,
+      -1.9070514033458559,
+      -0.22703242701509868,
+      1.0129192282535704,
+      0.09409069615384663
+    ],
+    "upper": [
+      -0.5463927795269163,
+      2.203024346651825,
+      -1.5621220280506285,
+      0.10520844561079418,
+      1.2753469536922304,
+      0.5127951989791719
+    ]
+  },
+  "说明": "未核验候选。释放区域由20条训练示教的首次夹持后开爪附近95个关节姿态加2°余量得到；仅为任务区域候选，须结合盒子位置和画面核对。当前接触摘要仍绑定覆盖不足的旧v1，必须更换为实际抓取部位的新标定。reviewed保持false，不能直接用于真机。",
+  "release_zone_evidence": {
+    "dataset_manifest_sha256": "8df0e4de3af2f7e5c9c8e1d6f0fbb2d44cb343cee6d99e35f84c3f1837085a05",
+    "source_split": "train",
+    "episodes": 20,
+    "pose_rows": 95,
+    "joint_margin_deg": 2.0
+  }
+}

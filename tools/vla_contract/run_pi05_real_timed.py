@@ -7,14 +7,53 @@ from pathlib import Path
 import shlex,signal,subprocess,threading,time
 from zoneinfo import ZoneInfo
 import numpy as np
-from load_checkpoint17999_policy import load_policy
-from capture_pi05_live import PROMPT
-from pi05_async_inference import AsyncChunkPipeline,PendingChunk
+from load_checkpoint17999_policy import load_policy, runtime_control_spec
+from capture_pi05_live import PROMPT,DEFAULT_CAMERA_PROFILE,local_profile
+from pi05_async_inference import AsyncChunkPipeline,PendingChunk,wait_for_acceptance,fresh_for_handoff
 from pi05_chunk_guard import JOINTS
+from pi05_gripper_control import add_gripper_arguments,gripper_control_from_args
+from pi05_grasp_flow import add_grasp_flow_arguments,grasp_flow_from_args
+from pi05_recorder_gate import require_recorder_idle
 from run_pi05_real_once import write
-from pi05_timed_guard import DEFAULT,load_guard,persist
+from pi05_timed_guard import DEFAULT,load_guard,persist,publish_request_if_fresh
 
 ROOT=Path(__file__).resolve().parents[2]
+
+def read_grasp_progress(path,now_monotonic_ns=None):
+    try:
+        progress=json.loads(path.read_text())
+        now=time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns
+        age=(now-progress['updated_monotonic_ns'])/1e6
+        keys=('phase','message','idle_arm_side','idle_arm_held','command_can_mm','feedback_can_mm','feedback_effort_nm',
+              'model_target_effort_nm','model_effort_overshoot_ignored','effective_effort_limit_nm',
+              'flow_target_effort_nm','acquire_elapsed_seconds','acquire_remaining_seconds',
+              'remaining_closure_mm','minimum_closure_seconds','closure_endpoint_reached',
+              'stable_confirmed_seconds','stable_required_seconds',
+              'release_confirmed','release_confirmation_seconds','release_required_seconds',
+              'release_commit_remaining_seconds','release_latched_can_mm','release_latched_effort_nm',
+              'acquire_motion_mode','preclose_contact_braking','preclose_elapsed_seconds','preclose_hold_target_nm',
+              'pregrasp_motion_guard_active','pregrasp_motion_scale','pregrasp_height_projection',
+              'pregrasp_hard_boundary_applied','pregrasp_joint_smoothing',
+              'pregrasp_flange_height_mm','pregrasp_tool_height_mm','pregrasp_height_ceiling_mm')
+        result={key:(round(progress[key],3) if type(progress[key]) is float else progress[key])
+                for key in keys if key in progress}
+        result.update(progress_age_ms=round(age,1),progress_stale=not 0<=age<=1000)
+        if result['progress_stale']:result['message']='抓取状态暂未刷新，请查看控制器状态'
+        return result
+    except (OSError,ValueError,KeyError,TypeError):return None
+
+
+def wait_for_live_stream(capture,stream,log_path,timeout_seconds=10):
+    deadline=time.monotonic()+timeout_seconds
+    while not (stream/'latest.json').exists():
+        if capture.poll() is not None:
+            raise RuntimeError('真机观测流未启动：'+log_path.read_text()[-2000:].strip())
+        if time.monotonic()>deadline:
+            diagnostic=stream/'input_status.json'
+            detail=diagnostic.read_text().strip() if diagnostic.exists() else '尚无输入诊断，查看 '+str(log_path)
+            raise RuntimeError('等待真机观测超时：'+detail)
+        time.sleep(.005)
+
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -22,7 +61,14 @@ def main():
     parser.add_argument('--profile',type=Path,default=ROOT/'config/pi05_checkpoint9999_runtime.json')
     parser.add_argument('--duration-seconds',type=float,default=10)
     parser.add_argument('--guard-profile',type=Path,default=DEFAULT)
+    parser.add_argument('--camera-source-profile',type=Path)
+    add_gripper_arguments(parser)
+    add_grasp_flow_arguments(parser)
     args=parser.parse_args()
+    gripper_control=gripper_control_from_args(parser,args)
+    grasp_flow=grasp_flow_from_args(parser,args,gripper_control)
+    camera_profile=local_profile(args.camera_source_profile or
+        json.loads(args.profile.read_text()).get('camera_source_profile',DEFAULT_CAMERA_PROFILE))
     if not np.isfinite(args.duration_seconds) or args.duration_seconds<.1:
         parser.error('运动时长须为不小于 0.1 秒的有限数值')
     guard,guard_sha=load_guard(args.guard_profile)
@@ -47,8 +93,14 @@ def main():
             print(json.dumps({'phase':phase,**kw},ensure_ascii=False),flush=True)
     def heartbeat():
         while not done.wait(5):
-            with mutex:print(json.dumps({'heartbeat':True,'phase':state.get('phase'),
-                'elapsed_seconds':round(time.monotonic()-started,1)},ensure_ascii=False),flush=True)
+            progress=read_grasp_progress(out/'controller/grasp_flow_state.json')
+            with mutex:
+                message={'heartbeat':True,'phase':state.get('phase'),
+                         'elapsed_seconds':round(time.monotonic()-started,1),
+                         'real_observation_inference_calls':calls,'submitted_chunks':submitted}
+                if progress is not None and state.get('phase')=='executing_continuous_actions':
+                    message['grasp_progress']=progress
+                print(json.dumps(message,ensure_ascii=False),flush=True)
     thread=threading.Thread(target=heartbeat,daemon=True);thread.start()
     def interrupted(_sig,_frame):raise KeyboardInterrupt('限时测试已取消')
     signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
@@ -64,37 +116,39 @@ def main():
     for key,value in list(env.items()):
         if 'tjp' in value:env.pop(key)
     try:
-        event('loading_checkpoint',checkpoint_index=9999,duration_seconds=args.duration_seconds)
+        event('checking_recorder')
+        recorder_status=require_recorder_idle()
+        event('loading_checkpoint',checkpoint_index=json.loads(args.profile.read_text()).get('checkpoint_index'),duration_seconds=args.duration_seconds,
+              gripper_control=gripper_control.metadata(),grasp_flow=None if grasp_flow is None else grasp_flow.metadata(),
+              camera_source_profile={'path':camera_profile['_path'],'sha256':camera_profile['_sha256']},
+              recorder_status=recorder_status)
         began=time.perf_counter();policy,profile=load_policy(args.profile,progress=event);load_seconds=time.perf_counter()-began
+        spec=runtime_control_spec(profile,None if getattr(args,'inference_only',False) or getattr(args,'warmup_only',False) else gripper_control)
+        dim=spec['state_action_dim']
         import jax
-        event('warming_up',load_seconds=load_seconds)
-        warm={'state':np.zeros(14,np.float32),'images':{r:np.zeros((480,640,3),np.uint8)
+        event('warming_up',load_seconds=load_seconds,checkpoint_index=profile['checkpoint_index'],checkpoint=profile['checkpoint'])
+        warm={'state':np.zeros(dim,np.float32),'images':{r:np.zeros((480,640,3),np.uint8)
             for r in ('top_rgb','left_wrist_rgb','right_wrist_rgb')},'prompt':PROMPT}
         began=time.perf_counter();prediction=policy.infer(warm);warm_seconds=time.perf_counter()-began
-        if np.asarray(prediction['actions']).shape!=(16,14) or not np.isfinite(prediction['actions']).all():
+        if np.asarray(prediction['actions']).shape!=(16,dim) or not np.isfinite(prediction['actions']).all():
             raise ValueError('预热输出无效')
         del prediction;policy._rng=jax.random.key(20261127)
         event('starting_live_stream',warmup_seconds=warm_seconds,stream_seconds=stream_seconds)
         stream=out/'live'
-        command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --output-dir '+shlex.quote(str(stream))+' --stream-seconds '+f'{stream_seconds:g}'+' --stream-period-ms 100'
+        command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --camera-source-profile '+shlex.quote(camera_profile['_path'])+' --control-mode '+shlex.quote(profile.get('control_mode','position'))+' --output-dir '+shlex.quote(str(stream))+' --stream-seconds '+f'{stream_seconds:g}'+' --stream-period-ms 100'
         cap_env=dict(env)
         for key in ('FASTRTPS_DEFAULT_PROFILES_FILE','FASTDDS_DEFAULT_PROFILES_FILE'):
             cap_env[key]=str(ROOT/'config/collection_fastdds.xml')
         cap_log=(out/'capture.log').open('x');logs.append(cap_log)
         capture=subprocess.Popen(['bash','-c',command],cwd=ROOT,env=cap_env,stdin=subprocess.DEVNULL,
             stdout=cap_log,stderr=subprocess.STDOUT)
-        deadline=time.monotonic()+10
-        while not (stream/'latest.json').exists():
-            if capture.poll() is not None:
-                detail=(out/'capture.log').read_text()[-800:].strip()
-                raise RuntimeError('真机观测流未启动：'+detail)
-            if time.monotonic()>deadline:raise RuntimeError('等待真机观测超时')
-            time.sleep(.005)
+        wait_for_live_stream(capture,stream,out/'capture.log')
         ctrl_env=dict(env);ctrl_env['PYTHONPATH']=str(ROOT/'src/piper')+':'+str(ROOT/'tools/vla_contract')
         ctrl_log=(out/'controller.log').open('x');logs.append(ctrl_log)
         controller=subprocess.Popen(['/usr/bin/python3',str(ROOT/'tools/vla_contract/execute_pi05_timed.py'),
             '--output-dir',str(out/'controller'),'--profile',str(args.profile.resolve()),
-            '--duration-seconds',str(args.duration_seconds),'--guard-profile',str(args.guard_profile.resolve())],cwd=ROOT,env=ctrl_env,stdin=subprocess.DEVNULL,
+            '--duration-seconds',str(args.duration_seconds),'--guard-profile',str(args.guard_profile.resolve()),
+            *gripper_control.controller_args(),*([] if grasp_flow is None else grasp_flow.controller_args())],cwd=ROOT,env=ctrl_env,stdin=subprocess.DEVNULL,
             stdout=ctrl_log,stderr=subprocess.STDOUT)
         register();event('checking_robot_feedback')
         deadline=time.monotonic()+10
@@ -104,6 +158,9 @@ def main():
             time.sleep(.005)
         ready=json.loads((out/'controller/ready.json').read_text())
         if ready['guard_sha256']!=guard_sha:raise ValueError('推理与控制器的门禁配置摘要不一致')
+        if ready['gripper_control']!=gripper_control.metadata():raise ValueError('推理与控制器的夹爪力矩配置不一致')
+        if ready.get('grasp_flow')!=(None if grasp_flow is None else grasp_flow.metadata()):
+            raise ValueError('推理与控制器的抓取流程配置不一致')
         lower,upper=ready['joint_lower_rad'],ready['joint_upper_rad']
         token=ready['token'];profile_sha=hashlib.sha256(args.profile.read_bytes()).hexdigest()
         result_path=out/'controller/result.json'
@@ -122,6 +179,11 @@ def main():
                 if not directory.is_relative_to(stream):raise ValueError('观测路径超出本次采集目录')
                 observation_path=directory/'observation.npz'
                 captured=json.loads((directory/'capture.json').read_text())
+                flow_state=out/'controller/grasp_flow_state.json'
+                if grasp_flow is not None and flow_state.exists():
+                    barrier=json.loads(flow_state.read_text()).get('resume_after_monotonic_ns')
+                    if barrier is not None and captured.get('oldest_source_monotonic_ns',-1)<=barrier:
+                        time.sleep(.002);continue
                 oldest_monotonic=captured.get('oldest_source_monotonic_ns')
                 if oldest_monotonic is not None:
                     source_age_ns=time.monotonic_ns()-oldest_monotonic
@@ -153,7 +215,7 @@ def main():
             inference_finished_ns=time.time_ns();inference_finished_monotonic_ns=time.monotonic_ns()
             inference_ms=(time.perf_counter()-began)*1000
             actions=np.asarray(prediction['actions'],dtype=np.float32)
-            if actions.shape!=(16,14) or not np.isfinite(actions).all():raise ValueError('真机推理输出必须为有限的 16×14')
+            if actions.shape!=(16,dim) or not np.isfinite(actions).all():raise ValueError(f'真机推理输出必须为有限的 16×{dim}')
             calls+=1
             # 立即拷到主机内存，避免交接线程读取时与下一次推理共享设备缓冲。
             prediction=dict(prediction,actions=actions.copy())
@@ -166,12 +228,15 @@ def main():
             nonlocal submitted
             if result_path.exists():raise RuntimeError('控制器已结束，不再提交动作块')
             if controller.poll() is not None:raise RuntimeError('控制器已退出，不再提交动作块')
-            chunk=out/'chunks'/f'{sequence:06d}';chunk.mkdir()
+            chunk=out/'chunks'/f'{sequence:06d}'
+            if chunk.exists():chunk=out/'chunks'/f'{sequence:06d}_capture_{pending.frame_sequence:06d}'
+            chunk.mkdir()
             actions,observed,path=persist(chunk,pending.prediction,pending.observation['state'],
                 {'checkpoint':profile['checkpoint'],'observation':pending.observation_path,
                  'inference_ms':pending.inference_ms,'capture_sequence':pending.frame_sequence},
                 guard,guard_sha,lower,upper)
             request={'sequence':sequence,'token':token,'guard_sha256':guard_sha,'checkpoint':profile['checkpoint'],
+                'grasp_flow_sha256':None if grasp_flow is None else grasp_flow.sha,
                 'profile_sha256':profile_sha,'actions_path':str(path),
                 'actions_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
                 'execution_mode':'bimanual','reference_timestamp_ns':pending.captured['reference_timestamp_ns'],
@@ -183,16 +248,22 @@ def main():
                 request['inference_finished_monotonic_ns']=pending.inference_finished_monotonic_ns
             write(chunk/'request_evidence.json',{**request,'inference_ms':pending.inference_ms,
                 'capture_sequence':pending.frame_sequence,'async_inference':True})
-            write(out/'controller/request.json',request);submitted+=1
+            if not publish_request_if_fresh(out/'controller/request.json',request,
+                    is_fresh=lambda:fresh_for_handoff(pending,time.time_ns(),now_monotonic_ns=time.monotonic_ns())):
+                write(chunk/'handoff_drop.json',{'sequence':sequence,'motion_request_submitted':False,
+                    'reason':'动作文件或请求落盘后已超过交接时效，等待下一份新鲜推理结果'})
+                return False
+            submitted+=1
+            return True
         def wait_accepted(sequence):
-            end=time.monotonic()+.2
-            while time.monotonic()<end:
+            def read_accepted():
                 ack=out/'controller/accepted.json'
-                if ack.exists() and json.loads(ack.read_text()).get('sequence')==sequence:return True
-                if result_path.exists():return False
-                if controller.poll() is not None:return False
-                time.sleep(.001)
-            return result_path.exists() or controller.poll() is not None
+                return json.loads(ack.read_text()).get('sequence') if ack.exists() else None
+            def read_rejected():
+                path=out/'controller/rejected.json'
+                return json.loads(path.read_text()) if path.exists() else None
+            return wait_for_acceptance(sequence,read_accepted=read_accepted,
+                read_rejected=read_rejected,should_stop=should_stop)
         def should_stop():
             nonlocal motion_deadline
             if result_path.exists():return True
@@ -220,21 +291,28 @@ def main():
             'chunk_transition_seconds':guard.get('chunk_transition_seconds',0.),
             'real_observation_inference_calls':calls,'submitted_chunks':submitted,'handed_off_chunks':handed_off,
             'dropped_stale_chunks':pipeline.dropped_stale_chunks,'controller':control,
+            'rejected_stale_chunks':pipeline.rejected_stale_chunks,
             'output':str(out),'initial_pose_config':str(ROOT/'config/pi05_real_initial_pose_17999.json')}
         write(out/'result.json',result);event('completed' if result['passed'] else 'stopped',result=str(out/'result.json'),
             motion_cycles=control['motion_cycles'],actual_motion=control.get('actual_motion'),error=control.get('error'))
         return 0 if result['passed'] else 1
     except BaseException as error:
         if pipeline is not None:pipeline.stop()
+        controller_stop_requested=controller is not None and controller.poll() is None
         stop(controller)
         control_path=out/'controller/result.json'
         control=json.loads(control_path.read_text()) if control_path.exists() else None
         message=str(error)
-        if control is not None and control.get('error'):
+        cleanup_interrupt=(controller_stop_requested and control is not None
+                           and (control.get('error') or '').startswith('KeyboardInterrupt:'))
+        if control is not None and control.get('error') and not cleanup_interrupt:
             message=f'{message}；控制器：{control["error"]}'
         result={'passed':False,'status':'stopped','error_type':type(error).__name__,'error':message,
+            'controller_stop_requested_by_orchestrator':controller_stop_requested,
+            'controller_interrupt_during_cleanup':cleanup_interrupt,
             'async_inference':True,'real_observation_inference_calls':calls,'submitted_chunks':submitted,
             'dropped_stale_chunks':None if pipeline is None else pipeline.dropped_stale_chunks,'controller':control}
+        result['rejected_stale_chunks']=None if pipeline is None else pipeline.rejected_stale_chunks
         write(out/'result.json',result);event('stopped',error_type=type(error).__name__,error=message,result=str(out/'result.json'))
         return 1
     finally:

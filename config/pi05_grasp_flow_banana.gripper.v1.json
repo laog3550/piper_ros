@@ -1,0 +1,39 @@
+{
+  "schema_version": "piper_grasp_flow/1",
+  "reviewed": true,
+  "require_site_verification": true,
+  "task_phase": "banana_first_pick_and_place",
+  "side": "left",
+  "hold_inactive_arm_until_released": true,
+  "release_mode": "air_drop_into_box",
+  "release_gate": "model_intent",
+  "contact_profile_sha256": "2d4dcb48dbfdc540952773b7d62f04f410c35c04ff7f4ede521d02315c8a92ce",
+  "acquire_gate": "closing_intent",
+  "retain_latched_effort_on_model_overshoot": true,
+  "closing_intent_travel_mm": 5.0,
+  "closing_intent_confirm_seconds": 0.1,
+  "stable_seconds": 0.5,
+  "stable_opening_span_mm": 0.2,
+  "acquire_timeout_seconds": 20.0,
+  "resume_timeout_seconds": 1.5,
+  "release_confirm_seconds": 0.1,
+  "release_commit_seconds": 0.3,
+  "说明": "左臂首次抓取期间固定右臂关节、夹爪位置和实测力矩目标；释放执行窗口结束进入released后，平滑恢复双臂模型控制。闭合意图确认后并行预夹持，接触前跟随模型并以标定速度补足预紧静差，补偿跨块保持；首次出现完整且经范围核对的夹持目标时提前锁存，避免接触确认后目标跳变。负载持续存在且开口稳定后确认接触，随后按0.5mm/s限速预紧，运动中的短暂负载不单独认作接触。模型动作持续刷新，仅对抓取侧未确认抬升作相对高度限制和速度平滑，夹稳并取得新观测后放行。无绝对开口窗口，保留闭合终点、实测负载、故障和时效检查。释放仍连续确认0.1秒并保持本次模型夹爪开爪及卸载目标0.3秒；实际抓取和落盒效果待现场核验。",
+  "site_id": "banana_actual_20261207",
+  "site_verification": {
+    "path": "/home/mips/piper_ros/.offline/grasp_setup_20261207_v1/gripper_release_verification.json",
+    "sha256": "952f5e4c04def42cce89164f0702cb63d7959695ef6148c1c66c28380a7d7d0d"
+  },
+  "acquire_motion_mode": "parallel_guarded",
+  "parallel_motion": {
+    "contact_confirm_seconds": 0.1,
+    "contact_opening_span_mm": 0.2,
+    "max_unverified_lift_mm": 0.5,
+    "brake_distance_mm": 5.0,
+    "joint_acceleration_deg_s2": 180.0,
+    "kinematics_evidence": {
+      "path": ".offline/grasp_parallel_update_20261208_v1/kinematics_review.json",
+      "sha256": "e4a9bde67cbc209c2c55dbb8f099e999c111631285d4309caaddae6b6d8b7be4"
+    }
+  }
+}

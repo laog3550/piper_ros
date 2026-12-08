@@ -13,11 +13,15 @@ import numpy as np
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'src/piper'))
-from piper_can_session import Session,Refused,recorder_idle
+from piper_can_session import Session,GripperSession,Refused,recorder_idle
 from piper.piper_can_writer import CanWriterLease
-from piper.piper_feedback import CORE_FEEDBACK_CAN_IDS,encode_limit_query,decode_gripper
+from piper.piper_feedback import CORE_FEEDBACK_CAN_IDS,encode_limit_query
+from load_checkpoint17999_policy import runtime_control_spec
+from pi05_gripper_control import (add_gripper_arguments,
+                                  gripper_control_from_args, gripper_feedback, configure_gripper_execution)
 from pi05_chunk_guard import (Limiter,validate,desired_at,gripper_command_counts,JOINTS,
-                             EXECUTION_MODES,execution_actions,validate_execution_packet)
+                             EXECUTION_MODES,execution_actions,validate_execution_packet,
+                             model_state_from_can_feedback)
 
 
 def atomic(path,value):
@@ -26,20 +30,9 @@ def atomic(path,value):
     temporary.replace(path)
 
 
-class ControlledArm(Session):
-    def __init__(self,port,directory):
-        super().__init__(port,directory)
-        self.gripper=None
-        self.gripper_seen=0
-    def process(self,frame):
-        super().process(frame)
-        grip=decode_gripper(frame.arbitration_id,frame.data)
-        if grip is not None:
-            self.gripper=grip;self.gripper_seen=time.monotonic()-max(0.0,time.time()-frame.timestamp)
+class ControlledArm(GripperSession):
     def check(self):
         super().check()
-        if self.gripper is None or time.monotonic()-self.gripper_seen>.08:
-            raise Refused('夹爪反馈过期或缺失')
         if self.last_target and any(abs(self.angles[j]-self.last_target[j])>3 for j in self.angles):
             raise Refused('实际关节与最后下发目标的误差超过 3°')
 
@@ -49,19 +42,24 @@ def main():
     parser.add_argument('--output-dir',type=Path,required=True)
     parser.add_argument('--execution-mode',choices=EXECUTION_MODES,default='bimanual')
     parser.add_argument('--profile',type=Path,default=ROOT/'config/pi05_checkpoint17999_runtime.json')
+    add_gripper_arguments(parser)
     args=parser.parse_args()
+    gripper_control=gripper_control_from_args(parser,args)
     profile_path=args.profile.resolve()
     if not profile_path.is_relative_to(ROOT):raise ValueError('控制配置超出项目目录')
     profile_bytes=profile_path.read_bytes()
-    expected=json.loads(profile_bytes)['checkpoint']
+    profile=json.loads(profile_bytes)
+    runtime_control_spec(profile,gripper_control)
+    expected=profile['checkpoint']
     profile_sha256=hashlib.sha256(profile_bytes).hexdigest()
     output=args.output_dir.resolve()
     if not output.is_relative_to(ROOT) or 'tjp' in str(output):raise ValueError('控制日志目录超出允许范围')
     output.mkdir(parents=True,exist_ok=False)
     leases=[];arms=[];trajectory=[]
     result={'说明':'只执行一个模型动作块；关节目标速度限 3°/s、偏移限 5°，夹爪目标速度限 2 mm/s、偏移限 2 mm。不是完整任务验收。',
-            'status':'preparing','motion_cycles':0,'execution_mode':args.execution_mode}
-    current=None;right_hold=None;actual_samples=[];right_command_counts=set()
+            'status':'preparing','motion_cycles':0,'execution_mode':args.execution_mode,
+            'gripper_control':gripper_control.metadata()}
+    current=None;right_hold=None;right_hold_effort=None;actual_samples=[];right_command_counts=set()
     def pump(seconds):
         deadline=time.monotonic()+seconds
         while time.monotonic()<deadline:
@@ -77,12 +75,17 @@ def main():
         for arm in arms:
             arm.check()
             values.extend([*[float(np.deg2rad(arm.angles[j])) for j in range(1,7)],arm.gripper])
-        return np.asarray(values,dtype=float)
-    def command(state):
+        if gripper_control.measured:values.extend(arm.gripper_effort_nm for arm in arms)
+        return model_state_from_can_feedback(values)
+    def command(state,control_dt=.02):
+        gripper_commands=[]
         if right_hold is not None:
             if (not np.array_equal(state[7:13],right_hold[:6])
                     or gripper_command_counts(state[13],1)!=gripper_command_counts(right_hold[6],1)):
                 raise Refused('右臂目标偏离本次锁定的保持目标')
+        if right_hold_effort is not None and state[15]!=right_hold_effort:
+            raise Refused('右夹爪力矩目标偏离本次锁定的保持目标')
+        plans=[]
         for index,arm in enumerate(arms):
             offset=index*7
             target={j:float(np.rad2deg(state[offset+j-1])) for j in range(1,7)}
@@ -91,10 +94,18 @@ def main():
             for j,value in target.items():
                 limit=arm.limits[j]
                 if not limit['min_angle_deg']<=value<=limit['max_angle_deg']:raise Refused('目标超出本次读回限位')
+            payload,gripper_command=gripper_control.command(state[offset+6],index,
+                target_effort_nm=state[14+index] if gripper_control.measured else None,
+                actual_effort_nm=arm.gripper_effort_nm,actual_position_m=arm.gripper,status=arm.gripper_status,
+                execution_dt=control_dt)
+            counts=int.from_bytes(payload[:4],'big',signed=True)
+            plans.append((arm,target,payload,counts))
+            gripper_commands.append(gripper_command)
+        for index,(arm,target,payload,counts) in enumerate(plans):
             arm.target(target)
-            counts=gripper_command_counts(state[offset+6],index)
-            arm.send(0x159,counts.to_bytes(4,'big',signed=True)+(500).to_bytes(2,'big')+bytes((1,0)))
+            arm.send(0x159,payload)
             if index==1:right_command_counts.add(counts)
+        return gripper_commands
     def sample_actual():
         value=actual_state();actual_samples.append(value.copy());return value
     try:
@@ -111,6 +122,7 @@ def main():
             if len(arm.limits)!=6:raise Refused('驱动限位读回不完整')
         token=secrets.token_hex(16)
         atomic(output/'ready.json',{'token':token,'status':'ready','execution_mode':args.execution_mode,
+                                   'gripper_control':gripper_control.metadata(),
                                    'state':actual_state().tolist(),'ready_at_ns':time.time_ns()})
         deadline=time.monotonic()+90
         while not (output/'request.json').exists():
@@ -129,6 +141,8 @@ def main():
             if str(data['execution_mode'].item())!=args.execution_mode:raise Refused('动作文件中的执行模式不一致')
             actions,state=validate_execution_packet(data['raw_actions'],data['actions'],data['observed_state'],args.execution_mode)
         current=actual_state()
+        if current.shape!=state.shape:
+            raise Refused('模型动作维度与夹爪控制模式不一致；16维实测力矩模型须显式启用反馈控制')
         if np.max(abs(current[JOINTS]-state[JOINTS]))>np.deg2rad(1):raise Refused('推理后实测状态已偏离观测超过 1°')
         now=time.time_ns()
         if not 0<=now-request['oldest_source_timestamp_ns']<=400_000_000:raise Refused('模型动作交接时原始观测超过 400 ms')
@@ -139,11 +153,15 @@ def main():
         # 保持目标由执行器在此刻独立锁定，不能由模型指定，也不随后续反馈刷新。
         if args.execution_mode=='left_hold_right':
             right_hold=current[7:14].copy()
+            if current.size==16:right_hold_effort=float(current[15])
             actions=execution_actions(actions,current,args.execution_mode)
             state=state.copy();state[7:14]=right_hold
+            if right_hold_effort is not None:state[15]=right_hold_effort
             validate(actions,state)
         actual_samples.append(current.copy())
         limiter=Limiter(current)
+        configure_gripper_execution(gripper_control,current,speed_limit_mm_s=2.,excursion_mm=2.,
+            execution_mode=args.execution_mode)
         result.update(status='executing',checkpoint=expected,input_state=observed_state.tolist(),
                       interpolation_state=state.tolist(),initial_actual=current.tolist(),
                       effective_first_action=actions[0].tolist(),effective_max_joint_delta_deg=float(np.rad2deg(np.max(abs(actions[:,JOINTS]-state[JOINTS])))),
@@ -157,17 +175,20 @@ def main():
             if dt>.08:raise Refused('执行调度停顿超过 80 ms')
             last_cycle=now_mono
             actual=sample_actual()
+            feedback=gripper_feedback(arms)
             desired=desired_at(actions,state,elapsed)
             applied=limiter.step(desired,min(.04,max(.001,dt)))
-            command(applied)
+            gripper_commands=command(applied,min(.04,max(.001,dt)))
             result['motion_cycles']+=1
-            trajectory.append({'elapsed_s':elapsed,'desired':desired.tolist(),'applied':applied.tolist(),'actual':actual.tolist()})
+            trajectory.append({'elapsed_s':elapsed,'desired':desired.tolist(),'applied':applied.tolist(),'actual':actual.tolist(),
+                               'gripper_command':gripper_commands,'gripper_feedback':feedback})
             pump(max(.001,.02-(time.monotonic()-now_mono)))
         # 只保持最后一个已经执行的限幅目标，不继续执行过期预测。
         until=time.monotonic()+.5
         while time.monotonic()<until:
             command(limiter.position);pump(.02);sample_actual()
         result.update(status='single_limited_chunk_executed',passed=True,final_actual=actual_state().tolist(),
+                      final_gripper_feedback=gripper_feedback(arms),
                       final_command=limiter.position.tolist(),velocity_limited_cycles=limiter.velocity_limited,
                       excursion_limited_cycles=limiter.excursion_limited,gripper_closed_clipped_cycles=limiter.gripper_closed_clipped,
                       final_actual_joint_delta_deg=np.rad2deg(actual_state()[JOINTS]-current[JOINTS]).tolist())

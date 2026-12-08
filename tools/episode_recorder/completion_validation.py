@@ -67,7 +67,12 @@ def supports_source_validation(metadata):
     action_source = metadata.get('task_metadata', {}).get('action_source', 'master_target')
     kinds = (('slave_feedback',) if action_source == 'follower_next_state'
              else ('master_target', 'slave_feedback'))
-    return metadata.get('mode') in ('skill', 'task') and bool(arms) and all(
+    raw_ready = metadata.get('task_metadata', {}).get('control_mode') != 'position_effort' or all(
+        f'/piper_direct/{arm}/{kind}' in metadata.get('topics', [])
+        for arm in arms for kind in (('master_target', 'slave_feedback')
+            if metadata.get('task_metadata',{}).get('effort_action_source','command') == 'command'
+            else ('slave_feedback',)))
+    return raw_ready and metadata.get('mode') in ('skill', 'task') and bool(arms) and all(
                               f'/piper_vector/{arm}/{kind}' in metadata.get('topics', [])
                               for arm in arms for kind in kinds)
 

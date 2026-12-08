@@ -45,6 +45,28 @@ def test_fresh_live_messages_are_insufficient_without_committed_bag(tmp_path):
     assert len(monitor.persisted) == 2
 
 
+def test_initial_effort_requires_recorded_command_but_not_continuous_resending(tmp_path):
+    topic='/piper_direct/left/master_target'
+    def validate(raw):
+        if raw[-1]==2:raise ValueError('失能')
+        return {'effort_nm':1.} if raw[-1]==1 else None
+    monitor=StartupReadiness([IMAGE,topic],effort_topics=[topic],effort_validator=validate)
+    for i in (0,1):monitor.observe(IMAGE,cdr(BASE+i*20_000_000),wall_ns=BASE+20_000_000,monotonic_ns=100+i)
+    directory=bag(tmp_path,[(BASE+i*20_000_000,1,cdr(BASE+i*20_000_000)) for i in (0,1)])
+    monitor.observe(topic,cdr(BASE)+b'\x00',wall_ns=BASE,monotonic_ns=100)
+    assert not monitor.ready(directory,wall_ns=BASE+30_000_000,monotonic_ns=110)
+    monitor.observe(topic,cdr(BASE)+b'\x01',wall_ns=BASE,monotonic_ns=100)
+    assert not monitor.ready(directory,wall_ns=BASE+30_000_000,monotonic_ns=110)
+    with sqlite3.connect(directory/'bag_0.db3') as db:
+        db.execute('INSERT INTO topics VALUES(3,?)',(topic,))
+        db.execute('INSERT INTO messages VALUES(?,?,?)',(BASE,3,cdr(BASE)+b'\x01'))
+    assert monitor.ready(directory,wall_ns=BASE+30_000_000,monotonic_ns=110)
+    for i in (0,1):monitor.observe(IMAGE,cdr(BASE+2_000_000_000+i*20_000_000),wall_ns=BASE+2_020_000_000,monotonic_ns=2_000_000_000+i)
+    assert monitor.ready(directory,wall_ns=BASE+2_030_000_000,monotonic_ns=2_000_000_010)
+    monitor.observe(topic,cdr(BASE+2_030_000_000)+b'\x02',wall_ns=BASE+2_030_000_000,monotonic_ns=2_000_000_010)
+    assert not monitor.ready(directory,wall_ns=BASE+2_030_000_000,monotonic_ns=2_000_000_010)
+
+
 def test_committed_rows_do_not_hide_stopped_or_old_live_sources(tmp_path):
     monitor = StartupReadiness([IMAGE]);feed(monitor)
     directory = bag(tmp_path, [(BASE+i*20_000_000, 1, cdr(BASE+i*20_000_000)) for i in (0,1)])
@@ -52,6 +74,29 @@ def test_committed_rows_do_not_hide_stopped_or_old_live_sources(tmp_path):
     monitor.observe(IMAGE, cdr(BASE), wall_ns=BASE + 2_000_000_000, monotonic_ns=2_000_000_001)
     assert monitor.observations[IMAGE]['count'] == 0
     assert not monitor.ready(directory, wall_ns=BASE + 2_000_000_000, monotonic_ns=2_000_000_002)
+
+
+def test_actual_feedback_requires_two_healthy_recorded_gripper_frames_without_master(tmp_path):
+    topic='/piper_direct/left/slave_feedback'
+    def validate(raw):
+        if raw[-1]==2:raise ValueError('失能反馈')
+        return True if raw[-1]==1 else None
+    monitor=StartupReadiness([topic],frame_validators={topic:validate})
+    directory=bag(tmp_path,[])
+    with sqlite3.connect(directory/'bag_0.db3') as db:
+        db.execute('INSERT INTO topics VALUES(3,?)',(topic,))
+        # 同话题其他 CAN 帧及失能夹爪反馈不能满足落盘检查。
+        for i,kind in enumerate((0,0,2,1)):
+            db.execute('INSERT INTO messages VALUES(?,?,?)',(BASE+i*1_000_000,3,cdr(BASE+i*1_000_000)+bytes((kind,))))
+    for i in range(2):monitor.observe(topic,cdr(BASE+i*5_000_000)+b'\x01',wall_ns=BASE+5_000_000,monotonic_ns=100+i)
+    assert not monitor.ready(directory,wall_ns=BASE+10_000_000,monotonic_ns=110)
+    with sqlite3.connect(directory/'bag_0.db3') as db:
+        db.execute('INSERT INTO messages VALUES(?,?,?)',(BASE+5_000_000,3,cdr(BASE+5_000_000)+b'\x01'))
+    assert monitor.ready(directory,wall_ns=BASE+10_000_000,monotonic_ns=110)
+    assert monitor.evidence()['initial_gripper_commands']=={}
+    assert not monitor.ready(directory,wall_ns=BASE+200_000_000,monotonic_ns=200_000_000)
+    monitor.observe(topic,cdr(BASE+200_000_000)+b'\x02',wall_ns=BASE+200_000_000,monotonic_ns=200_000_000)
+    assert monitor.observations[topic]['count']==0
 
 
 def test_repeated_or_invalid_feedback_cannot_establish_readiness():

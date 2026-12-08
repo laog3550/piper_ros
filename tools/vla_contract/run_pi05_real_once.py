@@ -16,9 +16,10 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from load_checkpoint17999_policy import load_policy
+from load_checkpoint17999_policy import load_policy, runtime_control_spec
 from capture_pi05_live import PROMPT
 from pi05_chunk_guard import validate,ActionValidationError,execution_actions,EXECUTION_MODES
+from pi05_gripper_control import add_gripper_arguments,gripper_control_from_args
 
 ROOT=Path(__file__).resolve().parents[2]
 
@@ -60,8 +61,9 @@ def persist_prediction(out,prediction,observed_state,metadata,execution_mode='bi
 
 def infer_without_motion(out,policy,profile,env,captures,load_seconds,warm_seconds):
     """仅订阅真机观测并推理，不创建 CAN 控制器或提交运动请求。"""
+    dim=runtime_control_spec(profile)['state_action_dim']
     target=out/'observation'
-    command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --output-dir '+shlex.quote(str(target))
+    command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --control-mode '+shlex.quote(profile.get('control_mode','position'))+' --output-dir '+shlex.quote(str(target))
     capture_env=dict(env)
     for key in ('FASTRTPS_DEFAULT_PROFILES_FILE','FASTDDS_DEFAULT_PROFILES_FILE'):
         capture_env[key]=str(ROOT/'config/collection_fastdds.xml')
@@ -78,7 +80,7 @@ def infer_without_motion(out,policy,profile,env,captures,load_seconds,warm_secon
     prediction=policy.infer(obs)
     elapsed=time.perf_counter()-began;finished_ns=time.time_ns()
     actions=np.asarray(prediction['actions'],dtype=np.float32)
-    if actions.shape!=(16,14) or not np.isfinite(actions).all():raise ValueError('真机推理输出必须为有限的 16×14')
+    if actions.shape!=(16,dim) or not np.isfinite(actions).all():raise ValueError(f'真机推理输出必须为有限的 16×{dim}')
     with (out/'raw_actions.npz').open('xb') as stream:
         np.savez(stream,actions=actions,observed_state=obs['state'])
     violations=[]
@@ -107,7 +109,9 @@ def main():
     parser.add_argument('--profile',type=Path,default=ROOT/'config/pi05_checkpoint17999_runtime.json')
     parser.add_argument('--execution-mode',choices=EXECUTION_MODES,default='bimanual',
                         help='left_hold_right：左臂执行模型目标，右臂保持执行开始时的实际位姿和夹爪开口')
+    add_gripper_arguments(parser)
     args=parser.parse_args()
+    gripper_control=gripper_control_from_args(parser,args)
     if args.prepare_only and args.inference_only:parser.error('--prepare-only 与 --inference-only 不能同时使用')
     out=args.output_dir.resolve()
     if not out.is_relative_to(ROOT) or 'tjp' in str(out):raise ValueError('会话输出目录超出允许范围')
@@ -159,13 +163,16 @@ def main():
     for key,value in list(env.items()):
         if 'tjp' in value:env.pop(key)
     try:
-        event('loading_pinned_checkpoint17999',execution_mode=args.execution_mode)
+        event('loading_pinned_checkpoint17999',execution_mode=args.execution_mode,
+              gripper_control=gripper_control.metadata())
         began=time.perf_counter();policy,profile=load_policy(args.profile,progress=event);load_seconds=time.perf_counter()-began
+        spec=runtime_control_spec(profile,None if getattr(args,'inference_only',False) or getattr(args,'prepare_only',False) else gripper_control)
+        dim=spec['state_action_dim']
         import jax
         event('warming_up',load_seconds=load_seconds)
-        warm={'state':np.zeros(14,np.float32),'images':{r:np.zeros((480,640,3),np.uint8) for r in ('top_rgb','left_wrist_rgb','right_wrist_rgb')},'prompt':PROMPT}
+        warm={'state':np.zeros(dim,np.float32),'images':{r:np.zeros((480,640,3),np.uint8) for r in ('top_rgb','left_wrist_rgb','right_wrist_rgb')},'prompt':PROMPT}
         began=time.perf_counter();discard=policy.infer(warm);warm_seconds=time.perf_counter()-began
-        if np.asarray(discard['actions']).shape!=(16,14) or not np.isfinite(discard['actions']).all():raise ValueError('预热输出无效')
+        if np.asarray(discard['actions']).shape!=(16,dim) or not np.isfinite(discard['actions']).all():raise ValueError('预热输出无效')
         del discard
         policy._rng=jax.random.key(20261126)
         if args.prepare_only:
@@ -184,7 +191,8 @@ def main():
         ctrl_env=dict(env);ctrl_env['PYTHONPATH']=str(ROOT/'src/piper')+':'+str(ROOT/'tools/vla_contract')
         controller_log=(out/'controller.log').open('x')
         controller=subprocess.Popen(['/usr/bin/python3',str(ROOT/'tools/vla_contract/execute_pi05_chunk.py'),
-            '--output-dir',str(out/'controller'),'--execution-mode',args.execution_mode,'--profile',str(args.profile.resolve())],cwd=ROOT,env=ctrl_env,stdin=subprocess.DEVNULL,stdout=controller_log,stderr=subprocess.STDOUT)
+            '--output-dir',str(out/'controller'),'--execution-mode',args.execution_mode,'--profile',str(args.profile.resolve()),
+            *gripper_control.controller_args()],cwd=ROOT,env=ctrl_env,stdin=subprocess.DEVNULL,stdout=controller_log,stderr=subprocess.STDOUT)
         write(active,{'kind':'infer','model_pid':os.getpid(),'controller_pid':controller.pid,'output':str(out)})
         ready=out/'controller/ready.json';deadline=time.monotonic()+10
         while not ready.exists():
@@ -193,10 +201,11 @@ def main():
             time.sleep(.005)
         readiness=json.loads(ready.read_text())
         if readiness['execution_mode']!=args.execution_mode:raise ValueError('控制器预备模式与推理模式不一致')
+        if readiness['gripper_control']!=gripper_control.metadata():raise ValueError('推理与控制器的夹爪力矩配置不一致')
         token=readiness['token']
         def capture(name):
             target=out/name
-            command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --output-dir '+shlex.quote(str(target))
+            command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --control-mode '+shlex.quote(profile.get('control_mode','position'))+' --output-dir '+shlex.quote(str(target))
             cap_env=dict(env)
             cap_env['FASTRTPS_DEFAULT_PROFILES_FILE']=str(ROOT/'config/collection_fastdds.xml')
             cap_env['FASTDDS_DEFAULT_PROFILES_FILE']=str(ROOT/'config/collection_fastdds.xml')

@@ -1,9 +1,9 @@
 """带来源、故障、时效及写入互斥检查的从臂 CAN 会话；不自动使能或解除急停。"""
 from collections import Counter
 import json
-import socket
 import time
 import can
+from pi05_recorder_gate import RecorderStatusError,require_recorder_idle
 from piper.piper_feedback import JOINT_COMMAND_LIMITS_DEG,decode,decode_joint_angles,decode_joint_limit
 from piper.piper_two_can_align import encode_joint_targets
 
@@ -13,17 +13,8 @@ class Refused(RuntimeError):
 
 
 def recorder_idle():
-    path = '/tmp/piper_complete_task_recorder_20261117.sock'
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(3)
-        connection.connect(path)
-        connection.sendall(b'{"action":"status"}')
-        chunks = []
-        while chunk := connection.recv(1000000):
-            chunks.append(chunk)
-    response = json.loads(b''.join(chunks))
-    if not response.get('ok') or response['result']['state'] != 'idle':
-        raise Refused('录制器未确认 idle，不执行接管测试')
+    try:return require_recorder_idle()
+    except RecorderStatusError as error:raise Refused(str(error)) from error
 
 
 class Session:
@@ -170,3 +161,28 @@ class Session:
             self.record(phase, target)
             if u >= 1:
                 break
+
+
+class GripperSession(Session):
+    """在既有 CAN 会话检查之外，完整读取同帧的开口、反馈力矩和状态。"""
+    def __init__(self, port, directory):
+        super().__init__(port, directory)
+        self.gripper = None
+        self.gripper_effort_nm = None
+        self.gripper_status = None
+        self.gripper_seen = 0
+
+    def process(self, frame):
+        super().process(frame)
+        if frame.arbitration_id == 0x2A8:
+            if len(frame.data) != 8:
+                raise Refused('夹爪反馈帧必须为 8 字节，包含开口、力矩与状态')
+            self.gripper = int.from_bytes(frame.data[:4], 'big', signed=True) * 1e-6
+            self.gripper_effort_nm = int.from_bytes(frame.data[4:6], 'big', signed=True) * .001
+            self.gripper_status = frame.data[6]
+            self.gripper_seen = time.monotonic() - max(0., time.time() - frame.timestamp)
+
+    def check(self):
+        super().check()
+        if self.gripper is None or time.monotonic() - self.gripper_seen > .08:
+            raise Refused('夹爪反馈过期或缺失')

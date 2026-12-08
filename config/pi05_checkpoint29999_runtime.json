@@ -1,0 +1,83 @@
+{
+  "说明": "29999 从臂实测力矩模型的显式真机运行配置，绑定本轮 train 的16维归一化与训练后文件指纹；执行时显式启用夹爪反馈控制，左右闭合符号按用户确认均为-1。离线验证已完成，实物抓取成功率未验证。",
+  "checkpoint_index": 29999,
+  "camera_source_profile": "/home/mips/piper_ros/config/camera_source_profile.pi05_runtime_20261208_v1.json",
+  "checkpoint": "/home/mips/pi05_datas/training_runs/banana_effort_continue_19999_add10000_b16_20261130/checkpoints/pi05_piper_measured_effort_continue_19999/banana_20261130/29999",
+  "openpi_root": "/home/mips/piper_ros/.offline/real_17999_runtime/openpi",
+  "openpi_commit": "215abfb217dbac7d5f1273282331b9b1866c0479",
+  "normalization": "assets/local/piper_train/norm_stats.json",
+  "model": {
+    "action_dim": 32,
+    "action_horizon": 16,
+    "max_token_len": 200,
+    "dtype": "bfloat16",
+    "paligemma_variant": "gemma_2b_lora",
+    "action_expert_variant": "gemma_300m_lora",
+    "pi05": true,
+    "discrete_state_input": true,
+    "pytorch_compile_mode": "max-autotune"
+  },
+  "control_mode": "position_effort",
+  "action_space": "absolute_joint_position_gripper_effort",
+  "state_action_dim": 16,
+  "feature_names": [
+    "left.joint1",
+    "left.joint2",
+    "left.joint3",
+    "left.joint4",
+    "left.joint5",
+    "left.joint6",
+    "left.gripper",
+    "right.joint1",
+    "right.joint2",
+    "right.joint3",
+    "right.joint4",
+    "right.joint5",
+    "right.joint6",
+    "right.gripper",
+    "left.gripper_effort",
+    "right.gripper_effort"
+  ],
+  "effort_action_source": "follower_next_state",
+  "gripper_effort": {
+    "schema_version": "piper_gripper_effort/2",
+    "unit": "N·m",
+    "action_source": "follower_next_state_0x2A8",
+    "state_source": "slave_feedback_0x2A8",
+    "layout": "positions_then_efforts",
+    "semantics": "desired_measured_effort_nm",
+    "range_nm": [
+      -32.768,
+      32.767
+    ]
+  },
+  "action_mask": {
+    "schema_version": "piper_action_mask/1",
+    "unknown_placeholder": 0.0,
+    "normalization": "valid_entries_only",
+    "loss": "per_step_valid_dimension_mean",
+    "effort_policy": "next_enabled_feedback"
+  },
+  "normalization_version": "piper_measured_effort_train_20261130_v1",
+  "sha256": {
+    "_CHECKPOINT_METADATA": "a218e8f4167dc076b7e541fe51922c0b239cff77ec0dd611e2f0bea0e385ed30",
+    "assets/local/piper_train/norm_stats.json": "700084ec6c1364b105b2b9ffc63d3233d04ab02e965140833e10ea979e7fe441",
+    "params/_METADATA": "88464a384c524c50fa1a92c1685d23a79570c62807a0ccf021f5f9307fff137c",
+    "params/_sharding": "54899ee3f4d45eee96ddada379a19a9da1324792b141fa0449608620571e6b01",
+    "params/array_metadatas/process_0": "da5f8952b77ab352fa92e3e58d742bfe0db5b9c1b956212f8279895b9df03721",
+    "params/d/db04ea6f0c8e58af702b16c85c76178a": "dbdb3ffd710092a42f3a6396cfed8404165e791c5d1a9481a954e46f30412be7",
+    "params/manifest.ocdbt": "ad8c9d7a53439f80a6d251e744ace7fa568a67fc73f37bf6c2df60fd86cd2e06",
+    "params/ocdbt.process_0/d/1ce3c6ad641da03e9d4dc739664fd2c7": "667bdff2edb0b79244089da54cf457008fe5d833441b07e094f9c5eb8513fc66",
+    "params/ocdbt.process_0/d/66c4f7fdd3eacd899e6f81ccef219557": "dba1082fc65ec4230f9a01dabb8081d9bca171a8f307389f4beb0ca565f343e7",
+    "params/ocdbt.process_0/d/79235de56672a1b9ae065bc505a36702": "afd8c64ca0f113249d972c7ac71373bdf9ad6274cc3c40fffce3d54bf3f12271",
+    "params/ocdbt.process_0/d/7da2d71c89509901469340ec0a6ed9a2": "b94cee6bde6c18c9ae3cdbee5ad2e1773d9542a183b9351ea935bdd0b290b156",
+    "params/ocdbt.process_0/d/ac93fa13f314371caa15208519a5b77e": "fff2f8b328c86ab34912c01d5758210df1805bcd73e3709be401d1989b9b18c3",
+    "params/ocdbt.process_0/d/c2d0769b71d8f9559a64fdf4cc0b77a4": "10001108adf47eb80353e21403f13acf41a8b8f590188e0365cb95e24572d58d",
+    "params/ocdbt.process_0/d/c4ce06f056b02797605f10f25cfb50b4": "07acfd7d4e20fbf5de9f7a2ed9aacb91f0587cf376832f8db52daa5142e6ae58",
+    "params/ocdbt.process_0/d/e12fa813bbb1210ece386449c0c3815c": "5bacd8b3cc8edab4d580b138c56e62bf187c53cb072ed12ccf63d90cad1dd9d2",
+    "params/ocdbt.process_0/d/e47f7d6baf76cf541bf926fadc4c6dfd": "3345daf9d576495cf0481b310e7528b385f77646cc32d79045e4fe107ba7b3fb",
+    "params/ocdbt.process_0/d/e83719d5d1b3a950edf316933da4e4f5": "e43163c6c67941f90156dcc5ae501720f0e0ea0dabfe8651c50b5c3aca84ff33",
+    "params/ocdbt.process_0/manifest.ocdbt": "539f223099afe6b24f90737a22dbe4cb7b4290367a8d034c625fe874b3940aa3"
+  },
+  "offline_evaluation": "/home/mips/pi05_datas/evaluations/pi05_effort_checkpoint29999_20261201_v1/evaluation.json"
+}

@@ -18,6 +18,8 @@ from contextlib import redirect_stderr, redirect_stdout
 import numpy as np
 
 from piper_pi05_adapter import ACTION_HORIZON, PiperInputs, PiperOutputs
+from piper_control_schema import control_spec, recorded_effort_source,CONFIRMED_LAST_FRAME_POLICY
+from piper_episode_splits import validate_episode_split_plan
 
 
 OPENPI_COMMIT = "215abfb217dbac7d5f1273282331b9b1866c0479"
@@ -26,6 +28,12 @@ ASSET_ID = "local/piper_train"
 NORMALIZATION_SCHEMA = "piper_train_normalization/1"
 CHECKPOINT_NORMALIZATION = f"assets/{ASSET_ID}/norm_stats.json"
 SINGLE_ARM_SKILLS = {"pick_and_place_banana_in_box": "banana_in_box"}
+
+
+def data_spec(record):
+    mode = record.get('arm_mode', 'LEFT')
+    return control_spec(record.get('control_mode', 'position'),
+                        ('left', 'right') if mode == 'BIMANUAL' else (mode.lower(),), recorded_effort_source(record))
 
 
 def digest(path):
@@ -103,6 +111,18 @@ def normalization_stats(path, *, dim=7):
     return stats
 
 
+def masked_stats_evidence(path, spec):
+    if 'action_mask' not in spec:
+        return
+    masking = json.loads(path.read_text()).get('masking', {})
+    if masking.get('schema_version') != spec['action_mask']['schema_version']:
+        raise ValueError('力矩归一化资产缺少排除未知标签的统计证据，须重新计算')
+    for key in ('state_valid_counts', 'action_valid_counts'):
+        counts = np.asarray(masking.get(key, []))
+        if counts.shape != (spec['state_action_dim'],) or counts.dtype.kind not in 'iu' or np.any(counts < 2):
+            raise ValueError('力矩归一化资产的逐维有效样本计数不足或无效')
+
+
 def normalization_version_valid(value, data_convention_version):
     return (isinstance(value, str) and bool(value.strip()) and value == value.strip()
             and not value.upper().startswith("UNVERIFIED") and value != data_convention_version)
@@ -115,7 +135,8 @@ def check_normalization(proof, source_evidence):
     if proof.get("normalization_verified") is not True:
         raise ValueError("训练归一化统计尚未独立核验")
     asset = evidence_file(proof.get("normalization"), "训练归一化资产")
-    normalization_stats(asset)
+    normalization_stats(asset, dim=data_spec(source_evidence)['state_action_dim'])
+    masked_stats_evidence(asset, data_spec(source_evidence))
     record_path = evidence_file(proof.get("normalization_provenance"), "归一化来源记录")
     record = json.loads(record_path.read_text(encoding="utf-8"))
     expected = {
@@ -128,6 +149,8 @@ def check_normalization(proof, source_evidence):
     }
     if "gripper_space" in source_evidence:
         expected["gripper_space"] = source_evidence["gripper_space"]
+    if source_evidence.get('control_mode') == 'position_effort':
+        expected.update(data_spec(source_evidence))
     if not isinstance(record, dict) or any(record.get(key) != value for key, value in expected.items()):
         raise ValueError("归一化统计未绑定当前已审计的 train 划分、来源或资产 SHA-256")
     return {"normalization_version": version,
@@ -138,7 +161,8 @@ def check_normalization(proof, source_evidence):
 def write_normalization_provenance(asset, evidence, version, output):
     if not normalization_version_valid(version, evidence["data_convention_version"]):
         raise ValueError("统计版本不能为空、UNVERIFIED 或原始数据约定版本")
-    normalization_stats(asset)
+    normalization_stats(asset, dim=data_spec(evidence)['state_action_dim'])
+    masked_stats_evidence(asset, data_spec(evidence))
     record = {"schema_version": NORMALIZATION_SCHEMA, "status": "computed_from_audited_train_split",
               "normalization_version": version, "normalization_sha256": digest(asset),
               "source_split": "train", "openpi_commit": OPENPI_COMMIT,
@@ -147,6 +171,8 @@ def write_normalization_provenance(asset, evidence, version, output):
                   "train_dataset_sha256", "train_episodes")}}
     if "gripper_space" in evidence:
         record["gripper_space"] = evidence["gripper_space"]
+    if evidence.get('control_mode') == 'position_effort':
+        record.update(data_spec(evidence))
     output.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"status": "normalization_computed_pending_independent_review",
             "normalization_version": version,
@@ -155,18 +181,39 @@ def write_normalization_provenance(asset, evidence, version, output):
 
 
 def run_openpi_script(root, script, config):
+    masked = getattr(config, 'policy_metadata', {}).get('control_mode') == 'position_effort'
+    if masked and script == 'compute_norm_stats.py':
+        from piper_masked_training import compute_masked_norm_stats
+        return compute_masked_norm_stats(config)
     from importlib.util import module_from_spec, spec_from_file_location
     spec = spec_from_file_location(f"piper_{Path(script).stem}", root / "scripts" / script)
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
+    if masked and script == 'train.py':
+        from piper_masked_training import LoaderProxy
+        module._data_loader = LoaderProxy(module._data_loader)
     module.main(config.name if script == "compute_norm_stats.py" else config)
 
 
 def bind_checkpoint_normalization(checkpoint, evidence):
     asset = checkpoint / CHECKPOINT_NORMALIZATION
     approved = evidence_file(evidence.get("normalization"), "已核准归一化资产")
-    if normalization_stats(asset) != normalization_stats(approved):
+    dim = data_spec(evidence)['state_action_dim']
+    masked_stats_evidence(approved, data_spec(evidence))
+    if normalization_stats(asset, dim=dim) != normalization_stats(approved, dim=dim):
         raise ValueError("checkpoint 内的归一化统计与独立核准资产不一致")
+    if evidence.get('control_mode')=='position_effort':
+        # 上游 normalize.save 只序列化数值统计；核对数值后补回已核准的掩码证据。
+        document=json.loads(asset.read_text())
+        expected_masking=json.loads(approved.read_text())['masking']
+        if 'masking' not in document:
+            document['masking']=expected_masking
+            temporary=asset.with_suffix('.binding.tmp.json')
+            temporary.write_text(json.dumps(document,ensure_ascii=False,indent=2)+'\n')
+            temporary.replace(asset)
+        elif document['masking']!=expected_masking:
+            raise ValueError('checkpoint 的掩码统计证据与核准资产不一致')
+    masked_stats_evidence(asset, data_spec(evidence))
     return {"checkpoint_normalization_path": CHECKPOINT_NORMALIZATION,
             "checkpoint_normalization_sha256": digest(asset)}
 
@@ -183,7 +230,8 @@ def verify_checkpoint_normalization(checkpoint, record):
     asset = checkpoint / CHECKPOINT_NORMALIZATION
     if not asset.is_file() or record.get("checkpoint_normalization_sha256") != digest(asset):
         raise ValueError("checkpoint 归一化资产 SHA-256 不匹配")
-    normalization_stats(asset)
+    normalization_stats(asset, dim=data_spec(record)['state_action_dim'])
+    masked_stats_evidence(asset, data_spec(record))
 
 
 def check_openpi(root, base_checkpoint):
@@ -231,7 +279,7 @@ def install_lerobot_v3_compat(site_packages):
 
 
 def verify_openpi_v3_reader(dataset, base_checkpoint, arm_mode, *, finetune_mode="full",
-                            gripper_space="zero-corrected"):
+                            gripper_space="zero-corrected", control_mode='position', effort_action_source='follower_next_state'):
     """Read one real v3 batch through the fixed OpenPI training transforms."""
     info_path = dataset / "train" / "meta" / "info.json"
     if json.loads(info_path.read_text(encoding="utf-8")).get("codebase_version") != "v3.0":
@@ -249,10 +297,13 @@ def verify_openpi_v3_reader(dataset, base_checkpoint, arm_mode, *, finetune_mode
         dataset_v3.HF_LEROBOT_HOME = home
         try:
             config = build_config("local/piper_train", base_checkpoint, Path(temporary), 1, 1, arm_mode,
-                                  finetune_mode=finetune_mode, gripper_space=gripper_space)
+                                  finetune_mode=finetune_mode, gripper_space=gripper_space, control_mode=control_mode, effort_action_source=effort_action_source)
             config = dataclasses.replace(config, num_workers=0)
             loader = data_loader.create_data_loader(
                 config, num_batches=1, skip_norm_stats=True, framework="pytorch")
+            if control_mode == 'position_effort':
+                from piper_masked_training import MaskedLoader
+                loader = MaskedLoader(loader)
             observation, actions = next(iter(loader))
         finally:
             if previous is None:
@@ -262,7 +313,20 @@ def verify_openpi_v3_reader(dataset, base_checkpoint, arm_mode, *, finetune_mode
             dataset_v3.HF_LEROBOT_HOME = previous_home
     if tuple(observation.state.shape) != (1, 32) or tuple(actions.shape) != (1, ACTION_HORIZON, 32):
         raise ValueError("固定 OpenPI 训练读取器输出的 Piper 状态或动作形状错误")
-    return {"state_shape": list(observation.state.shape), "action_shape": list(actions.shape)}
+    result = {"state_shape": list(observation.state.shape), "action_shape": list(actions.shape)}
+    if control_mode == 'position_effort':
+        spec = data_spec({'arm_mode': arm_mode, 'control_mode': control_mode, 'effort_action_source':effort_action_source})
+        dim = spec['state_action_dim']
+        position_dim = dim // 8 * 7
+        action_mask = np.asarray(observation.action_mask).astype(bool)
+        effort = np.asarray(actions)[..., position_dim:dim][action_mask[..., position_dim:dim]]
+        low, high = spec['gripper_effort']['range_nm']
+        if effort.size and (not np.isfinite(effort).all() or np.any(effort < low) or np.any(effort > high)):
+            raise ValueError('训练读取器的力矩通道无效')
+        result.update(state_action_dim=dim,
+                      action_mask_shape=list(action_mask.shape),
+                      gripper_effort_action_range_nm=[float(effort.min()), float(effort.max())] if effort.size else None)
+    return result
 
 
 def verify_base_checkpoint(base_checkpoint):
@@ -277,12 +341,19 @@ def verify_base_checkpoint(base_checkpoint):
             raise ValueError(f"官方 checkpoint SHA-256 不匹配：{relative}")
 
 
-def check_dataset(dataset, evidence, audit_report, *, require_normalization=True):
+def check_dataset(dataset, evidence, audit_report, *, require_normalization=True, source_digest_fn=None):
     """只接受由 Episode 转换器产出的本地 LeRobot v3 与独立核验凭据。"""
     manifest_path = dataset / "conversion_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     proof = json.loads(evidence.read_text(encoding="utf-8"))
     audit = json.loads(audit_report.read_text(encoding="utf-8"))
+    spec = data_spec(manifest)
+    effort_mode = spec['control_mode'] == 'position_effort'
+    complete_task = manifest.get('purpose') == 'complete_task'
+    arms = ('left', 'right') if manifest.get('arm_mode') == 'BIMANUAL' else (manifest.get('arm_mode', '').lower(),)
+    if effort_mode and (any(manifest.get(key) != value or proof.get(key) != value
+                            for key, value in spec.items())):
+        raise ValueError('力矩数据的字段顺序、来源、单位及维度须与独立证据一致')
     gripper_space = manifest.get("gripper_space", "zero-corrected")
     if gripper_space not in ("raw", "zero-corrected"):
         raise ValueError("转换清单的 gripper_space 无效")
@@ -301,13 +372,14 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
         "action_provenance",
         "human_demonstration" if action_source == "master_target" else None)
     if (manifest.get("format") != "LeRobotDataset v3.0"
-            or manifest.get("purpose") != "success_sft"
-            or manifest.get("arm_mode") not in ("LEFT", "RIGHT")
-            or manifest.get("action_space") != "absolute_joint_position_7"
+            or manifest.get("purpose") not in ('success_sft', 'complete_task')
+            or manifest.get("arm_mode") not in ("LEFT", "RIGHT", 'BIMANUAL')
+            or (complete_task and manifest.get('arm_mode') != 'BIMANUAL')
+            or manifest.get("action_space") != spec['action_space']
             or manifest_provenance != expected_provenance
-            or manifest.get("joint_names") != [f"{manifest.get('arm_mode', '').lower()}.joint{i}" for i in range(1, 7)]
-            + [f"{manifest.get('arm_mode', '').lower()}.gripper"]):
-        raise ValueError("LeRobot 转换清单不是单臂 Piper 绝对 7 维数据")
+            or manifest.get("joint_names") != [f'{arm}.{joint}' for arm in arms
+                for joint in (*[f'joint{i}' for i in range(1, 7)], 'gripper')]):
+        raise ValueError("LeRobot 转换清单的 Piper 动作空间或位置顺序无效")
     episodes = manifest.get("episodes")
     if not isinstance(episodes, list) or not episodes or not all(isinstance(row, dict) for row in episodes):
         raise ValueError("转换清单没有 Episode")
@@ -316,7 +388,7 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
     if (proof.get("status") not in allowed_status
             or proof.get("conversion_manifest_sha256") != digest(manifest_path)
             or proof.get("source_audit_sha256") != digest(audit_report)
-            or proof.get("action_space") != "absolute_joint_position_7"
+            or proof.get("action_space") != spec['action_space']
             or proof.get("arm_mode") != manifest["arm_mode"]
             or proof.get("action_provenance") != expected_provenance
             or proof.get("action_source", "master_target") != action_source
@@ -329,6 +401,12 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
     source_ids = {row.get("source_episode_id", row["episode_id"]) for row in episodes}
     if any(not isinstance(value, str) or not value for value in source_ids):
         raise ValueError("源 Episode ID 缺失")
+    completion_policy=manifest.get('completion_policy')
+    if completion_policy is not None:
+        if (not complete_task or completion_policy!=CONFIRMED_LAST_FRAME_POLICY
+                or proof.get('completion_policy')!=completion_policy
+                or audit.get('completion_policy')!=completion_policy):
+            raise ValueError('完成帧人工复核策略与独立审计或训练证据不一致')
     audited = {row.get("episode_id"): row for row in audit.get("sources", [])
                if row.get("eligible") is True}
     if (audit.get("schema_version") != "piper_real_data_audit_v2"
@@ -337,19 +415,34 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
             or source_ids - set(audited)):
         raise ValueError("独立来源审计未核准所有训练 Episode")
     labels = proof.get("episode_skills")
-    if not isinstance(labels, dict) or set(labels) != ids or set(labels.values()) - set(SINGLE_ARM_SKILLS.values()):
-        raise ValueError("核验证据必须逐 Episode 标注 banana_in_box")
-    counts = {(split, skill): 0 for split in ("train", "test") for skill in SINGLE_ARM_SKILLS.values()}
-    groups = {"train": set(), "test": set()}
+    skill_labels = ({None: 'complete_task'} if complete_task else SINGLE_ARM_SKILLS)
+    if not isinstance(labels, dict) or set(labels) != ids or set(labels.values()) - set(skill_labels.values()):
+        raise ValueError('核验证据须逐 Episode 标注 banana_in_box 或完整任务的 complete_task')
+    episode_policy=manifest.get('split_policy')
+    if episode_policy is not None:
+        validate_episode_split_plan(episode_policy,sorted(source_ids))
+        if audit.get('split_policy')!=episode_policy or proof.get('split_policy')!=episode_policy:
+            raise ValueError('转换、审计和训练证据的 Episode 随机划分计划不一致')
+    splits=('train','validation','test') if episode_policy else ('train','test')
+    counts = {(split, skill): 0 for split in splits for skill in skill_labels.values()}
+    groups = {split:set() for split in splits}
     counted_sources = set()
+    source_splits={}
     for row in episodes:
         split = row.get("split")
-        if split not in ("train", "test") or not isinstance(row.get("frames"), int) or row["frames"] < ACTION_HORIZON:
+        if split not in splits or not isinstance(row.get("frames"), int) or row["frames"] < ACTION_HORIZON:
             raise ValueError("Episode 划分或连续帧数不满足 16 步训练")
         skill, group_id, task_text = row.get("skill_id"), row.get("group_id"), row.get("task_text")
         source_id = row.get("source_episode_id", row["episode_id"])
+        if source_id in source_splits and source_splits[source_id]!=split:
+            raise ValueError('同一源 Episode 跨越数据划分')
+        source_splits[source_id]=split
+        if episode_policy and episode_policy['assignments'][source_id]!=split:
+            raise ValueError('Episode 实际划分与固定随机计划不一致')
         audited_row = audited[source_id]
-        if (skill not in SINGLE_ARM_SKILLS or labels[row["episode_id"]] != SINGLE_ARM_SKILLS[skill]
+        if completion_policy and audited_row.get('completion_policy')!=completion_policy:
+            raise ValueError('Episode 未按同一完成帧策略审计')
+        if (skill not in skill_labels or labels[row["episode_id"]] != skill_labels[skill]
                 or not isinstance(group_id, str) or not group_id.strip()
                 or not isinstance(task_text, str) or not task_text.strip()
                 or audited_row.get("kind") != "native_episode"
@@ -360,8 +453,10 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
                 or audited_row.get("action_source", "master_target") != action_source
                 or audited_row.get("suggested_split") != split):
             raise ValueError("Episode 技能、任务文本、场景组或审计切分不一致")
+        if effort_mode and any(audited_row.get(key) != value for key, value in spec.items()):
+            raise ValueError('来源审计未核验同一位置/力矩契约')
         source = Path(row.get("source", ""))
-        if not source.is_absolute() or row.get("source_sha256") != episode_source_digest(source):
+        if not source.is_absolute() or row.get("source_sha256") != (source_digest_fn or episode_source_digest)(source):
             raise ValueError("Episode 来源文件摘要不匹配")
         meta = json.loads((source / "episode.json").read_text(encoding="utf-8"))
         fields = meta.get("task_metadata")
@@ -369,13 +464,13 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
         if not isinstance(instruction, str) or not instruction.strip() or instruction.strip() != task_text:
             raise ValueError("Episode 的 task_metadata.language_instruction 缺失或与转换清单不一致")
         initial = fields.get("initial_conditions") if isinstance(fields, dict) else None
-        if (meta.get("schema_version") != 2 or meta.get("mode") != "skill"
+        if (meta.get("schema_version") != 2 or meta.get("mode") != ('task' if complete_task else 'skill')
                 or meta.get("state") != "saved" or meta.get("episode_id") != source_id
                 or meta.get("outcome") != "success" or meta.get("skill") != skill
                 or not isinstance(fields, dict)
                 or fields.get("arm_mode") != manifest["arm_mode"]
                 or fields.get("time_domain") != "unix_ns"
-                or fields.get("action_space") != "absolute_joint_position_7"
+                or fields.get("action_space") != data_spec(fields)['action_space']
                 or fields.get("action_provenance") != expected_provenance
                 or fields.get("action_source", "master_target") != action_source
                 or fields.get("calibration_version") != row.get("calibration_version")
@@ -392,17 +487,27 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
         if source_id not in counted_sources:
             counts[split, labels[row["episode_id"]]] += 1
             counted_sources.add(source_id)
-    if groups["train"] & groups["test"]:
+    if not episode_policy and groups["train"] & groups["test"]:
         raise ValueError("同一 perturbation_id 场景组跨越训练/测试划分")
+    if complete_task and len({row['task_text'] for row in episodes}) != 1:
+        raise ValueError('完整任务训练必须使用同一固定语言指令')
     for field in ("calibration_version", "data_convention_version"):
         versions = {row[field] for row in episodes}
         if len(versions) != 1 or proof.get(field) != next(iter(versions)):
             raise ValueError(f"{field} 在 Episode 和核验证据中不一致")
-    if any(counts["train", skill] < 10 or counts["test", skill] < 3 for skill in SINGLE_ARM_SKILLS.values()):
-        raise ValueError(f"单臂香蕉入盒至少需要 10 个训练 Episode 和 3 个测试 Episode：{counts}")
-    for split in ("train", "test"):
+    if any(counts["train", skill] < 10 or counts["test", skill] < 3 for skill in skill_labels.values()):
+        raise ValueError(f"每种训练任务至少需要 10 个训练 Episode 和 3 个测试 Episode：{counts}")
+    if episode_policy and any(counts['validation',skill]<3 for skill in skill_labels.values()):
+        raise ValueError('每种训练任务至少需要 3 个独立验证 Episode')
+    for split in splits:
         if not (dataset / split / "meta" / "info.json").is_file():
             raise ValueError(f"{split} LeRobot v3 数据集不存在")
+        if effort_mode:
+            info = json.loads((dataset / split / 'meta/info.json').read_text())
+            for key in ('action', 'observation.state', 'action_mask'):
+                feature = info.get('features', {}).get(key, {})
+                if feature.get('shape') != [spec['state_action_dim']] or feature.get('names') != spec['feature_names']:
+                    raise ValueError(f'{split}.{key} 的实际 LeRobot 特征不是所声明的位置/力矩格式')
     source_evidence = {"arm_mode": manifest["arm_mode"],
             "calibration_version": proof["calibration_version"],
             "data_convention_version": proof["data_convention_version"],
@@ -417,14 +522,21 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
                 for row in episodes if row["split"] == "train"], key=lambda row: row["episode_id"])}
     if "gripper_space" in manifest:
         source_evidence["gripper_space"] = gripper_space
+    if completion_policy:source_evidence['completion_policy']=completion_policy
+    if episode_policy:
+        source_evidence['split_policy']=episode_policy
+        source_evidence['validation_dataset_sha256']=dataset_files_digest(dataset/'validation')
+        source_evidence['test_dataset_sha256']=dataset_files_digest(dataset/'test')
+    if effort_mode:
+        source_evidence.update(spec)
     if require_normalization:
         source_evidence.update(check_normalization(proof, source_evidence))
     return source_evidence
 
 
 def build_config(repo_id, base_checkpoint, work_dir, steps, batch_size, arm_mode, *, finetune_mode="full",
-                 gripper_space="zero-corrected", asset_id=ASSET_ID, assets_dir=None):
-    """openpi 官方 API：独立图像槽、单臂或双臂绝对位置、Piper 专属归一化。"""
+                 gripper_space="zero-corrected", asset_id=ASSET_ID, assets_dir=None, control_mode='position', effort_action_source='follower_next_state'):
+    """OpenPI 官方 API：独立图像槽、单臂或双臂位置/力矩、Piper 专属归一化。"""
     from openpi import transforms
     from openpi.models.pi0_config import Pi0Config
     from openpi.training import config as cfg
@@ -436,6 +548,7 @@ def build_config(repo_id, base_checkpoint, work_dir, steps, batch_size, arm_mode
         raise ValueError("finetune_mode 仅支持 full/lora")
     if gripper_space not in ("raw", "zero-corrected"):
         raise ValueError("gripper_space 必须为 raw 或 zero-corrected")
+    spec = data_spec({'arm_mode': arm_mode, 'control_mode': control_mode, 'effort_action_source':effort_action_source})
     image_keys = {"top_rgb": "observation.images.top_rgb"}
     if arm_mode == "BIMANUAL":
         image_keys.update({f"{arm}_wrist_rgb": f"observation.images.{arm}_wrist_rgb"
@@ -445,6 +558,7 @@ def build_config(repo_id, base_checkpoint, work_dir, steps, batch_size, arm_mode
     repack = transforms.Group(inputs=[transforms.RepackTransform({
         "images": image_keys,
         "state": "observation.state", "actions": "action", "prompt": "task",
+        **({'action_mask': 'action_mask'} if control_mode == 'position_effort' else {}),
     })])
 
     @dataclasses.dataclass(frozen=True)
@@ -452,13 +566,13 @@ def build_config(repo_id, base_checkpoint, work_dir, steps, batch_size, arm_mode
         def __call__(self, model_config):
             if not getattr(model_config, "pi05", False) or model_config.action_dim != 32:
                 raise ValueError("Piper 适配仅支持 π0.5 的 32 维内部动作")
-            return transforms.Group(inputs=[PiperInputs(arm_mode.lower(), gripper_space=gripper_space)],
-                                    outputs=[PiperOutputs(arm_mode.lower(), gripper_space=gripper_space)])
+            return transforms.Group(inputs=[PiperInputs(arm_mode.lower(), gripper_space=gripper_space, control_mode=control_mode, effort_action_source=effort_action_source)],
+                                    outputs=[PiperOutputs(arm_mode.lower(), gripper_space=gripper_space, control_mode=control_mode, effort_action_source=effort_action_source)])
 
     data = cfg.SimpleDataConfig(
         repo_id=repo_id,
         assets=cfg.AssetsConfig(asset_id=asset_id, assets_dir=assets_dir),
-        base_config=cfg.DataConfig(action_sequence_keys=("action",), prompt_from_task=False,
+        base_config=cfg.DataConfig(action_sequence_keys=(("action", "action_mask") if control_mode == 'position_effort' else ("action",)), prompt_from_task=False,
                                    repack_transforms=repack),
         data_transforms=PiperTransformFactory(),
     )
@@ -479,6 +593,16 @@ def build_config(repo_id, base_checkpoint, work_dir, steps, batch_size, arm_mode
     if finetune_mode == "lora":
         from piper_pi05_lora import apply_lora_preset
         result = apply_lora_preset(result)
+    if control_mode == 'position_effort':
+        from piper_masked_training import MaskedPi0Config
+        masked_model = MaskedPi0Config(**dataclasses.asdict(result.model))
+        result = dataclasses.replace(result, name=result.name + '_position_effort_masked_v1', model=masked_model,
+                                     freeze_filter=masked_model.get_freeze_filter(),
+                                     policy_metadata={**result.policy_metadata, **spec,
+                                         'state': '关节位置 rad；夹爪开口 m；末尾为各臂反馈力矩 N·m',
+                                         'action': ('绝对位置 rad/m；末尾为各臂下一时刻实测力矩目标 N·m（保留符号）'
+                                                    if effort_action_source=='follower_next_state' else
+                                                    '绝对位置 rad/m；末尾为各臂指令力矩 N·m')})
     cfg._CONFIGS_DICT[result.name] = result
     return result
 
@@ -500,7 +624,8 @@ def load_validated_policy(openpi_root, checkpoint, record_path, evaluation_path)
     config = build_config("local/piper_train", Path(record["base_checkpoint"]),
                           record_path.parent, record["steps"], record["batch_size"], record["arm_mode"],
                           finetune_mode=record.get("finetune_mode", "full"),
-                          gripper_space=record.get("gripper_space", "zero-corrected"))
+                          gripper_space=record.get("gripper_space", "zero-corrected"),
+                          control_mode=record.get('control_mode', 'position'),effort_action_source=recorded_effort_source(record))
     return policy_config.create_trained_policy(config, checkpoint)
 
 
@@ -552,7 +677,8 @@ def main():
         install_lerobot_v3_compat(args.lerobot_v3_site_packages)
         reader = verify_openpi_v3_reader(args.dataset, args.base_checkpoint, evidence["arm_mode"],
                                         finetune_mode=args.finetune_mode,
-                                        gripper_space=evidence.get("gripper_space", "zero-corrected"))
+                                        gripper_space=evidence.get("gripper_space", "zero-corrected"),
+                                        control_mode=evidence.get('control_mode', 'position'),effort_action_source=recorded_effort_source(evidence))
         if not args.train and not args.prepare_normalization:
             print(json.dumps({"status": "data_gate_and_v3_reader_passed", "openpi_commit": revision,
                               "finetune_mode": args.finetune_mode,
@@ -572,7 +698,8 @@ def main():
         cfg = build_config("local/piper_train", args.base_checkpoint, args.work_dir,
                            args.steps, 1 if args.prepare_normalization else args.batch_size, evidence["arm_mode"],
                            finetune_mode=args.finetune_mode,
-                           gripper_space=evidence.get("gripper_space", "zero-corrected"))
+                           gripper_space=evidence.get("gripper_space", "zero-corrected"),
+                           control_mode=evidence.get('control_mode', 'position'),effort_action_source=recorded_effort_source(evidence))
         asset = cfg.assets_dirs / ASSET_ID / "norm_stats.json"
         if not args.prepare_normalization:
             asset.parent.mkdir(parents=True, exist_ok=True)
