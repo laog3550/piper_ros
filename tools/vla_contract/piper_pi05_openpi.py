@@ -341,6 +341,42 @@ def verify_base_checkpoint(base_checkpoint):
             raise ValueError(f"官方 checkpoint SHA-256 不匹配：{relative}")
 
 
+def verified_calibration_versions(episodes, audited, proof):
+    """保留逐来源相机版本；仅允许同安装、同设备角色的已审计原始 RGB 混合。"""
+    versions = {row['calibration_version'] for row in episodes}
+    if len(versions) == 1:
+        version = next(iter(versions))
+        if proof.get('calibration_version') != version:
+            raise ValueError('calibration_version 在 Episode 和核验证据中不一致')
+        return version
+    mapping = {row.get('source_episode_id', row['episode_id']): row['calibration_version']
+               for row in episodes}
+    if proof.get('calibration_version') != mapping:
+        raise ValueError('多版本相机数据必须逐源 Episode 绑定 calibration_version')
+    profiles, identities = {}, set()
+    for row in episodes:
+        source_id = row.get('source_episode_id', row['episode_id'])
+        accepted = audited[source_id].get('camera_source_profile') or {}
+        if accepted.get('scope') != 'raw_rgb_joint_camera_source_only':
+            raise ValueError('多版本相机数据缺少逐 Episode 原始 RGB 来源审计')
+        path = evidence_file(accepted, '相机来源配置')
+        if path not in profiles:
+            profiles[path] = json.loads(path.read_text())
+        profile = profiles[path]
+        cameras = profile.get('cameras', {})
+        if (profile.get('status') != 'accepted_for_raw_rgb_joint_camera_source'
+                or profile.get('calibration_version') != row['calibration_version']
+                or not profile.get('installation_epoch_id')
+                or accepted.get('installation_epoch_id') != profile['installation_epoch_id']
+                or set(cameras) != {'top', 'left_wrist', 'right_wrist'}):
+            raise ValueError('多版本相机配置与逐 Episode 审计不一致')
+        identities.add((profile['installation_epoch_id'], tuple(
+            (role, cameras[role]['serial'], cameras[role]['rgb_topic']) for role in sorted(cameras))))
+    if len(identities) != 1:
+        raise ValueError('多版本相机数据的安装、设备或图像角色不一致')
+    return mapping
+
+
 def check_dataset(dataset, evidence, audit_report, *, require_normalization=True, source_digest_fn=None):
     """只接受由 Episode 转换器产出的本地 LeRobot v3 与独立核验凭据。"""
     manifest_path = dataset / "conversion_manifest.json"
@@ -491,7 +527,8 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
         raise ValueError("同一 perturbation_id 场景组跨越训练/测试划分")
     if complete_task and len({row['task_text'] for row in episodes}) != 1:
         raise ValueError('完整任务训练必须使用同一固定语言指令')
-    for field in ("calibration_version", "data_convention_version"):
+    calibration = verified_calibration_versions(episodes, audited, proof)
+    for field in ("data_convention_version",):
         versions = {row[field] for row in episodes}
         if len(versions) != 1 or proof.get(field) != next(iter(versions)):
             raise ValueError(f"{field} 在 Episode 和核验证据中不一致")
@@ -509,7 +546,7 @@ def check_dataset(dataset, evidence, audit_report, *, require_normalization=True
                 if feature.get('shape') != [spec['state_action_dim']] or feature.get('names') != spec['feature_names']:
                     raise ValueError(f'{split}.{key} 的实际 LeRobot 特征不是所声明的位置/力矩格式')
     source_evidence = {"arm_mode": manifest["arm_mode"],
-            "calibration_version": proof["calibration_version"],
+            "calibration_version": calibration,
             "data_convention_version": proof["data_convention_version"],
             "counts": {f"{a}_{b}": v for (a, b), v in counts.items()},
             "conversion_manifest_sha256": digest(manifest_path), "evidence_sha256": digest(evidence),

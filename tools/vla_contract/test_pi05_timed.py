@@ -11,11 +11,17 @@ from pi05_timed_guard import project,load_guard
 from pi05_pregrasp_motion import flange_transform,heights
 
 class TimedTests(unittest.TestCase):
-    def run_case(self,refresh=True,stale_first=False,negative_gripper=False,alternate=False,duration=10.,monotonic_request=False,gripper_effort=None,measured=False,initial_openings=(0.,0.),model_effort_targets=None,joint5_at_limit=False,joint5_driver_upper=(70.,70.),stale_refresh=None,contact=False,grasp=False,grasp_no_force=False,grasp_stale_resume=False,execution_mode='bimanual',grasp_release=False,grasp_closing_intent=False,grasp_retain_latched=False,grasp_holding_request=None,grasp_release_commit=0.,grasp_release_confirm=None,grasp_release_rebound=False,refresh_seconds=.3,grasp_parallel=False,bad_kinematics=False,stage_hold=False):
+    def run_case(self,refresh=True,stale_first=False,negative_gripper=False,alternate=False,duration=10.,monotonic_request=False,gripper_effort=None,measured=False,initial_openings=(0.,0.),model_effort_targets=None,joint5_at_limit=False,joint5_driver_upper=(70.,70.),stale_refresh=None,contact=False,grasp=False,grasp_no_force=False,grasp_stale_resume=False,execution_mode='bimanual',grasp_release=False,grasp_closing_intent=False,grasp_retain_latched=False,grasp_holding_request=None,grasp_release_commit=0.,grasp_release_confirm=None,grasp_release_rebound=False,refresh_seconds=.3,grasp_parallel=False,bad_kinematics=False,stage_hold=False,return_hold_config=None,return_hold_resume=False,interpolation_override=None,can_failure_after_cycles=None,async_can_log=False):
         arms=[];sequence=-1;next_refresh=None;output=None;token=None;guard_sha=None;flow_sha=None
         grasp_progress=[]
         guard,_=load_guard()
         original_atomic=controller.atomic
+        return_locked_since=None;return_resume_started=False;return_pose=None
+        if return_hold_config is not None:
+            from pi05_motion_handoff import load_return_wait_config
+            region=load_return_wait_config({'side':'left','site_id':'test_return_hold',
+                                           'post_release_return_hold':return_hold_config})
+            return_pose=(region['lower']+region['upper'])/2
         class Clock:
             elapsed=0.
             def monotonic(self):return self.elapsed
@@ -34,9 +40,11 @@ class TimedTests(unittest.TestCase):
         class Arm:
             def __init__(self,port,directory):
                 self.index=0 if port=='can_left' else 1;self.bus=Bus();self.log=io.StringIO()
+                if async_can_log:
+                    self.log.close();self.log=controller.CanFrameJournal(directory/'frames.jsonl')
                 self.angles={j:0. for j in range(1,7)};self.gripper=initial_openings[self.index]
                 self.gripper_effort_nm=-.25;self.gripper_status=0x40
-                self.last_target=None;self.frames=[];self.errors=0;self.limits={};self.tx_count=Counter()
+                self.last_target=None;self.frames=[];self.errors=0;self.limits={};self.tx_count=Counter();self.last_rejected_frame=None
                 self.counts=Counter({cid:100 for cid in controller.CORE_FEEDBACK_CAN_IDS});arms.append(self)
             def check(self):pass
             def get_end_pose(self):
@@ -44,7 +52,17 @@ class TimedTests(unittest.TestCase):
                 if bad_kinematics:pose[0]+=5.
                 return pose
             def process(self,frame):raise AssertionError('测试不读取真实 CAN')
+            def receive(self,timeout=0):
+                if (self.index==0 and can_failure_after_cycles is not None
+                        and self.tx_count['0x151']>=can_failure_after_cycles):
+                    clock.elapsed+=.083
+                    self.last_rejected_frame={'id':0x2A5,'source_age_ms':83.,'poll_gap_ms':83.,'data':'00'*8}
+                    raise controller.Refused('原始 CAN 帧时间无效或过期：0.083s（can_left，CAN ID=0x2A5）')
+                return False
+            def diagnostics(self):return {'port':('can_left','can_right')[self.index],
+                'received_frames':0,'last_rejected_frame':self.last_rejected_frame}
             def send(self,cid,payload):
+                if async_can_log:self.log.append({'direction':'tx','id':cid,'data':bytes(payload).hex()})
                 self.frames.append((cid,bytes(payload)));self.tx_count[f'0x{cid:03X}']+=1
                 if cid==0x472:
                     j=payload[0];self.limits[j]={'min_angle_deg':float(np.rad2deg(LOWER[j-1])),
@@ -60,7 +78,7 @@ class TimedTests(unittest.TestCase):
             def acquire(self):pass
             def release(self):pass
         def packet():
-            nonlocal sequence
+            nonlocal sequence,return_locked_since,return_resume_started
             sequence+=1
             state=np.concatenate([np.r_[np.deg2rad(list(a.angles.values())),a.gripper] for a in arms])
             if measured:state=np.r_[state,[-.25,-.25]]
@@ -90,6 +108,15 @@ class TimedTests(unittest.TestCase):
             if stage_hold:
                 actions[:,7]=.1 if sequence%2 else -.1
                 actions[:,8]=.4;actions[:,13]=.03+RAW_CLOSED[1];actions[:,15]=-.35
+            if return_pose is not None and flow_status.exists():
+                progress=json.loads(flow_status.read_text())
+                if progress['phase']=='released':
+                    actions[:,:6]=return_pose+(.005 if sequence%2 else -.005)
+                    if progress.get('return_hold_phase')=='holding':
+                        if return_locked_since is None:return_locked_since=clock.elapsed
+                        actions[:,6]=.065+RAW_CLOSED[0]  # 等待时夹爪仍能按模型动作。
+                        if return_hold_resume and clock.elapsed-return_locked_since>.6:return_resume_started=True
+                    if return_resume_started:actions[:,0]=return_pose[0]+.3
             if negative_gripper:actions[:,6]=-.005710126
             stale_refresh_now=(sequence==1 and stale_refresh in ('once','output_once','future_once')) or (sequence>=1 and stale_refresh=='always')
             if stale_refresh_now:actions[:,0]=.7
@@ -132,6 +159,12 @@ class TimedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=controller.ROOT/'.offline',prefix='timed_controller_') as directory:
             output=Path(directory)/'controller'
             argv=['execute_pi05_timed.py','--output-dir',str(output),'--duration-seconds',str(duration),'--execution-mode',execution_mode]
+            if interpolation_override is not None:
+                selected_guard=dict(guard)
+                if interpolation_override=='legacy':selected_guard.pop('joint_interpolation',None)
+                else:selected_guard['joint_interpolation']=interpolation_override
+                guard_path=Path(directory)/'guard.json';guard_path.write_text(json.dumps(selected_guard))
+                argv+=['--guard-profile',str(guard_path)]
             if measured:
                 profile=json.loads((controller.ROOT/'config/pi05_checkpoint17999_runtime.json').read_text())
                 profile.update(control_mode='position_effort',effort_action_source='follower_next_state')
@@ -148,6 +181,8 @@ class TimedTests(unittest.TestCase):
                 from test_pi05_grasp_flow import settings
                 cfg=settings();cfg['contact_profile_sha256']=hashlib.sha256(contact_path.read_bytes()).hexdigest()
                 cfg['hold_inactive_arm_until_released']=stage_hold
+                if return_hold_config is not None:
+                    cfg.update(site_id='test_return_hold',post_release_return_hold=return_hold_config)
                 if grasp_closing_intent:
                     cfg.update(acquire_gate='closing_intent',closing_intent_travel_mm=5.,closing_intent_confirm_seconds=.1)
                     cfg['retain_latched_effort_on_model_overshoot']=grasp_retain_latched
@@ -176,6 +211,68 @@ class TimedTests(unittest.TestCase):
                 recovered,tail=read_journal(output/'trajectory.jsonl')
                 self.assertFalse(tail);self.assertEqual(recovered,trajectory)
         return code,result,trajectory,arms
+
+    def test_both_can_journals_are_complete_on_normal_controller_exit(self):
+        code,result,_,arms=self.run_case(duration=.16,async_can_log=True)
+        self.assertEqual(code,0,result.get('error'))
+        for side,arm in zip(('left','right'),arms):
+            record=result['can_frame_journals'][side]
+            self.assertTrue(record['writer_finished'])
+            self.assertIsNone(record['error'])
+            self.assertEqual(record['durable_events'],len(arm.frames))
+            self.assertEqual(record['submitted_events'],len(arm.frames))
+
+    def test_incomplete_can_journal_makes_controller_result_unsuccessful(self):
+        original=controller.CanFrameJournal.close
+        def close(journal,*args,**kwargs):return {**original(journal,*args,**kwargs),'writer_finished':False}
+        with patch.object(controller.CanFrameJournal,'close',close):
+            code,result,_,_=self.run_case(duration=.16,async_can_log=True)
+        self.assertEqual(code,1)
+        self.assertFalse(result['passed'])
+        self.assertIn('CAN 日志尚未完整持久化',result['error'])
+        self.assertIn('left',result['can_frame_journals'])
+        self.assertIn('right',result['can_frame_journals'])
+
+    def test_can_receive_failure_preserves_incomplete_cycle_and_frame_evidence(self):
+        code,result,rows,_=self.run_case(duration=1.,can_failure_after_cycles=2)
+        self.assertEqual(code,1)
+        self.assertIn('0.083s',result['error'])
+        self.assertEqual(result['motion_cycles'],2)
+        self.assertEqual(result['control_timing']['active_phase'],'feedback_pump')
+        self.assertGreaterEqual(result['control_timing']['active_phase_elapsed_ms'],82.99)
+        self.assertGreaterEqual(result['control_timing']['cycle_elapsed_ms'],82.99)
+        self.assertIn('max_control_dt_ms',result)
+        frame=result['can_diagnostics']['left']['last_rejected_frame']
+        self.assertEqual(frame['id'],0x2A5)
+        self.assertEqual(frame['source_age_ms'],83.)
+        self.assertTrue(result['trajectory_journal']['writer_finished'])
+        self.assertEqual(result['trajectory_journal']['durable_cycles'],2)
+        for row in rows:
+            self.assertIn('can_send',row['control_timing_ms'])
+            self.assertIn('feedback_check',row['control_timing_ms'])
+
+    def test_log_cleanup_failure_does_not_overwrite_original_can_stop_reason(self):
+        original=controller.TrajectoryJournal.close
+        def close(journal):return {**original(journal),'error':'模拟收尾持久化失败'}
+        with patch.object(controller.TrajectoryJournal,'close',close):
+            code,result,_,_=self.run_case(duration=1.,can_failure_after_cycles=2)
+        self.assertEqual(code,1)
+        self.assertIn('原始 CAN 帧时间无效或过期',result['error'])
+        self.assertIn('模拟收尾持久化失败',result['trajectory_log_error'])
+
+    def test_controller_samples_cubic_curve_and_keeps_legacy_linear_fallback(self):
+        from pi05_action_interpolation import ActionInterpolator
+        for override,method in ((None,'monotone_cubic'),('linear','linear'),('legacy','linear')):
+            with self.subTest(method=method,override=override):
+                code,result,rows,_=self.run_case(duration=.16,refresh=False,interpolation_override=override)
+                self.assertEqual(code,0,result.get('error'))
+                self.assertEqual(result['joint_interpolation'],method)
+                state=np.asarray(result['interpolation_state'])
+                actions=np.tile(state,(16,1));actions[:,[1,8]]=.5;actions[:,GRIPPERS]=.08
+                curve=ActionInterpolator(actions,state,method)
+                self.assertTrue(any(0<row['elapsed_s']<.1 for row in rows))
+                for row in rows:
+                    np.testing.assert_allclose(row['chunk_desired'],curve.position(row['elapsed_s']),atol=1e-14)
 
     def test_stage_holds_right_targets_and_actual_can_until_release_then_resumes(self):
         code,result,rows,arms=self.run_case(duration=26.,measured=True,contact=True,grasp=True,
@@ -218,6 +315,41 @@ class TimedTests(unittest.TestCase):
         self.assertTrue(result['arm_stage_hold']['active'])
         self.assertTrue(all(r['arm_stage_hold']['active'] for r in rows))
         self.assertTrue(all(r['gripper_command'][1]['position_m']==.02 for r in rows))
+
+    def test_left_return_wait_is_held_then_sustained_model_intent_resumes_actual_can(self):
+        from test_pi05_return_hold import parameters,profile,write_region
+        cfg=parameters()
+        with tempfile.TemporaryDirectory(dir=controller.ROOT/'config',prefix='return_wait_controller_') as directory:
+            binding=write_region(directory,cfg['lower'],cfg['upper'])
+            code,result,rows,arms=self.run_case(duration=26.,measured=True,contact=True,grasp=True,
+                grasp_release=True,grasp_release_commit=.3,grasp_release_confirm=.1,grasp_closing_intent=True,
+                grasp_parallel=True,monotonic_request=True,initial_openings=(.048,.02),
+                model_effort_targets=(-.4,-.25),stage_hold=True,return_hold_config=profile(binding),
+                return_hold_resume=True)
+        self.assertEqual(code,0,result.get('error'))
+        held=[r for r in rows if r['post_release_arm_hold']['active']]
+        resumed=[r for r in rows if r['post_release_arm_hold']['phase']=='completed']
+        self.assertTrue(held);self.assertTrue(resumed)
+        first_hold=rows.index(held[0]);self.assertGreater(first_hold,0)
+        self.assertTrue(any(r['grasp_flow']['phase']=='released' for r in rows[:first_hold]))
+        target=np.asarray(held[0]['post_release_arm_hold']['target_joint_rad'])
+        np.testing.assert_array_equal(target,rows[first_hold-1]['applied'][:6])
+        for r in held:
+            self.assertEqual(r['grasp_flow']['phase'],'released')
+            np.testing.assert_array_equal(r['applied'][:6],target)
+            self.assertEqual(r['grasp_flow']['idle_arm_side'],'left')
+            self.assertTrue(r['grasp_flow']['idle_arm_held'])
+        self.assertGreater(np.ptp([r['applied'][7] for r in held]),.01)
+        self.assertGreater(np.ptp([r['gripper_command'][0]['position_m'] for r in held]),.001)
+        self.assertGreater(max(r['applied'][0] for r in resumed),target[0]+.1)
+        self.assertEqual(result['post_release_arm_hold']['phase'],'completed')
+        # 左臂实际0x155..0x157载荷逐周期吻合；等待期间六轴不能夹杂预测微动。
+        for cid,pair in ((0x155,(0,1)),(0x156,(2,3)),(0x157,(4,5))):
+            frames=[p for c,p in arms[0].frames if c==cid]
+            self.assertEqual(len(frames),len(rows))
+            for payload,row in zip(frames,rows):
+                wire=np.array([int.from_bytes(payload[i:i+4],'big',signed=True)/1000 for i in (0,4)])
+                np.testing.assert_allclose(wire,np.rad2deg(np.asarray(row['applied'])[list(pair)]),atol=.000500001)
 
     def test_parallel_grasp_accepts_fresh_chunks_and_bounds_unconfirmed_lift_without_freezing_both_arms(self):
         code,result,rows,arms=self.run_case(duration=26.,measured=True,contact=True,grasp=True,

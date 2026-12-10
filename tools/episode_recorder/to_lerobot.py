@@ -492,6 +492,10 @@ def read_episode(path, arms, fps, max_age_ns, jitter_ns, materialize=False, spoo
             fail("complete_task 必须指定不大于 40 ms 的总体同步阈值")
         if not 0 <= max_camera_skew_ns <= 40_000_000:
             fail("complete_task 相机同步阈值不得大于 40 ms")
+        # 完整任务的最终门禁为严格 <40 ms。候选搜索也使用同一边界，
+        # 使恰好40 ms的最新组合退回到窗口内更早的合格真实组合。
+        max_camera_skew_ns = min(max_camera_skew_ns, 39_999_999)
+        max_source_skew_ns = min(max_source_skew_ns, 39_999_999)
         meta["_task_start_ns"] = start
     state_topics = CAN_STATES if input_format == "can-vector" else STATES
     if action_source != "master_target" and input_format != "can-vector":

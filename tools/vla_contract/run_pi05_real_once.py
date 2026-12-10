@@ -16,8 +16,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from load_checkpoint17999_policy import load_policy, runtime_control_spec
-from capture_pi05_live import PROMPT
+from load_checkpoint17999_policy import load_policy, runtime_control_spec, reset_policy_rng, policy_device
+from capture_pi05_live import PROMPT,DEFAULT_CAMERA_PROFILE
 from pi05_chunk_guard import validate,ActionValidationError,execution_actions,EXECUTION_MODES
 from pi05_gripper_control import add_gripper_arguments,gripper_control_from_args
 
@@ -26,6 +26,16 @@ ROOT=Path(__file__).resolve().parents[2]
 
 def write(path,value):
     tmp=path.with_suffix('.tmp.json');tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n');tmp.replace(path)
+
+
+def capture_command(profile,target):
+    """单次采集与连续入口使用同一运行配置中的相机来源。"""
+    camera=Path(profile.get('camera_source_profile',DEFAULT_CAMERA_PROFILE)).resolve()
+    return ('unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '
+            +shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))
+            +' --camera-source-profile '+shlex.quote(str(camera))
+            +' --control-mode '+shlex.quote(profile.get('control_mode','position'))
+            +' --output-dir '+shlex.quote(str(target)))
 
 
 def persist_prediction(out,prediction,observed_state,metadata,execution_mode='bimanual'):
@@ -63,7 +73,7 @@ def infer_without_motion(out,policy,profile,env,captures,load_seconds,warm_secon
     """仅订阅真机观测并推理，不创建 CAN 控制器或提交运动请求。"""
     dim=runtime_control_spec(profile)['state_action_dim']
     target=out/'observation'
-    command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --control-mode '+shlex.quote(profile.get('control_mode','position'))+' --output-dir '+shlex.quote(str(target))
+    command=capture_command(profile,target)
     capture_env=dict(env)
     for key in ('FASTRTPS_DEFAULT_PROFILES_FILE','FASTDDS_DEFAULT_PROFILES_FILE'):
         capture_env[key]=str(ROOT/'config/collection_fastdds.xml')
@@ -168,17 +178,16 @@ def main():
         began=time.perf_counter();policy,profile=load_policy(args.profile,progress=event);load_seconds=time.perf_counter()-began
         spec=runtime_control_spec(profile,None if getattr(args,'inference_only',False) or getattr(args,'prepare_only',False) else gripper_control)
         dim=spec['state_action_dim']
-        import jax
         event('warming_up',load_seconds=load_seconds)
         warm={'state':np.zeros(dim,np.float32),'images':{r:np.zeros((480,640,3),np.uint8) for r in ('top_rgb','left_wrist_rgb','right_wrist_rgb')},'prompt':PROMPT}
         began=time.perf_counter();discard=policy.infer(warm);warm_seconds=time.perf_counter()-began
         if np.asarray(discard['actions']).shape!=(16,dim) or not np.isfinite(discard['actions']).all():raise ValueError('预热输出无效')
         del discard
-        policy._rng=jax.random.key(20261126)
+        reset_policy_rng(policy,20261126)
         if args.prepare_only:
             result={'passed':True,'说明':'权重固定摘要、独立 GPU 环境与预热通过，未连接机械臂执行器。',
                     'checkpoint':profile['checkpoint'],'load_seconds':load_seconds,'warmup_seconds':warm_seconds,
-                    'device':str(jax.devices()[0]),'robot_commands':0,'real_observation_inference_calls':0}
+                    'device':policy_device(policy),'robot_commands':0,'real_observation_inference_calls':0}
             write(out/'result.json',result);event('prepared',result=str(out/'result.json'))
             return 0
         if args.inference_only:
@@ -205,7 +214,7 @@ def main():
         token=readiness['token']
         def capture(name):
             target=out/name
-            command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --control-mode '+shlex.quote(profile.get('control_mode','position'))+' --output-dir '+shlex.quote(str(target))
+            command=capture_command(profile,target)
             cap_env=dict(env)
             cap_env['FASTRTPS_DEFAULT_PROFILES_FILE']=str(ROOT/'config/collection_fastdds.xml')
             cap_env['FASTDDS_DEFAULT_PROFILES_FILE']=str(ROOT/'config/collection_fastdds.xml')

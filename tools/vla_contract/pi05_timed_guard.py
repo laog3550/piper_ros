@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 from pi05_chunk_guard import (LOWER,UPPER,JOINTS,GRIPPERS,RAW_CLOSED,ActionValidationError,numeric_chunk,
                              execution_actions,validate)
+from pi05_action_interpolation import INTERPOLATION_METHODS
 
 ROOT=Path(__file__).resolve().parents[2]
 DEFAULT=ROOT/'config/pi05_timed_guard.v4.json'
@@ -78,6 +79,8 @@ def load_guard(path=DEFAULT):
             if type(guard.get(key)) not in (int,float) or guard[key]!=expected:
                 raise ValueError(f'限时门禁 {key} 与绑定的数据集统计不一致')
     else:raise ValueError('限时门禁配置版本错误')
+    if guard.get('joint_interpolation','linear') not in INTERPOLATION_METHODS:
+        raise ValueError('未知关节插值方式')
     return guard,hashlib.sha256(content).hexdigest()
 
 def state_deviation_limit_deg(guard,source_age_s):

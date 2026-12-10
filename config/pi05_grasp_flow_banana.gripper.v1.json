@@ -18,7 +18,7 @@
   "resume_timeout_seconds": 1.5,
   "release_confirm_seconds": 0.1,
   "release_commit_seconds": 0.3,
-  "说明": "左臂首次抓取期间固定右臂关节、夹爪位置和实测力矩目标；释放执行窗口结束进入released后，平滑恢复双臂模型控制。闭合意图确认后并行预夹持，接触前跟随模型并以标定速度补足预紧静差，补偿跨块保持；首次出现完整且经范围核对的夹持目标时提前锁存，避免接触确认后目标跳变。负载持续存在且开口稳定后确认接触，随后按0.5mm/s限速预紧，运动中的短暂负载不单独认作接触。模型动作持续刷新，仅对抓取侧未确认抬升作相对高度限制和速度平滑，夹稳并取得新观测后放行。无绝对开口窗口，保留闭合终点、实测负载、故障和时效检查。释放仍连续确认0.1秒并保持本次模型夹爪开爪及卸载目标0.3秒；实际抓取和落盒效果待现场核验。",
+  "说明": "左臂放置后的回撤继续交给模型；进入已绑定的等待区域并由连续新动作块确认后，仅固定左臂六关节，夹爪仍跟随模型；后续持续离开等待区域的预测意图触发平滑恢复。左臂首次抓取期间固定右臂关节、夹爪位置和实测力矩目标；释放执行窗口结束进入released后，平滑恢复双臂模型控制。闭合意图确认后并行预夹持，接触前跟随模型并以标定速度补足预紧静差，补偿跨块保持；首次出现完整且经范围核对的夹持目标时提前锁存，避免接触确认后目标跳变。负载持续存在且开口稳定后确认接触，随后按0.5mm/s限速预紧，运动中的短暂负载不单独认作接触。模型动作持续刷新，仅对抓取侧未确认抬升作相对高度限制和速度平滑，夹稳并取得新观测后放行。无绝对开口窗口，保留闭合终点、实测负载、故障和时效检查。释放仍连续确认0.1秒并保持本次模型夹爪开爪及卸载目标0.3秒；实际抓取和落盒效果待现场核验。",
   "site_id": "banana_actual_20261207",
   "site_verification": {
     "path": "/home/mips/piper_ros/.offline/grasp_setup_20261207_v1/gripper_release_verification.json",
@@ -35,5 +35,17 @@
       "path": ".offline/grasp_parallel_update_20261208_v1/kinematics_review.json",
       "sha256": "e4a9bde67cbc209c2c55dbb8f099e999c111631285d4309caaddae6b6d8b7be4"
     }
+  },
+  "post_release_return_hold": {
+    "region": {
+      "path": "config/pi05_left_return_wait_region.v1.json",
+      "sha256": "f1eeb2da1b48b868b15adb5fdbae46e0b745266e812c26faa3cc9aa881b7139a"
+    },
+    "entry_confirm_seconds": 0.6,
+    "resume_confirm_seconds": 0.2,
+    "resume_margin_deg": 3.0,
+    "settle_span_deg": 4.0,
+    "lookahead_start_seconds": 0.3,
+    "lookahead_end_seconds": 0.9
   }
 }

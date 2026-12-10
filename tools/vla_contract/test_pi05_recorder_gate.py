@@ -54,9 +54,13 @@ class RecorderGateTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.RecorderStatusError,'服务不可用'):gate.require_recorder_idle()
 
     def test_failure_stops_parent_before_weights_capture_and_can(self):
+        profile=runner.ROOT/'config/pi05_checkpoint9999_runtime.json'
         with tempfile.TemporaryDirectory(dir=runner.ROOT/'.offline') as directory:
-            out=Path(directory)/'run'
-            with patch.object(sys,'argv',['program','--output-dir',str(out)]),\
+            root=Path(directory);out=root/'run'
+            (root/'.offline/real17999').mkdir(parents=True)
+            # 测试独占临时锁与 active_run，不能争用或覆盖其他推理/测试会话。
+            with patch.object(runner,'ROOT',root),\
+                 patch.object(sys,'argv',['program','--output-dir',str(out),'--profile',str(profile)]),\
                  patch.object(runner,'require_recorder_idle',side_effect=gate.RecorderStatusError('真实服务失联')),\
                  patch.object(runner,'load_policy') as load,patch.object(runner.subprocess,'Popen') as process,\
                  patch('sys.stdout',new_callable=io.StringIO):

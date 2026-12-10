@@ -143,6 +143,59 @@ class FlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'只能用于闭合意图'):
             validate_settings(cfg,{'sides':{'left':derive_side(calibration_record())}})
 
+    def test_closed_start_prediction_spike_waits_without_preclose_or_position_jump(self):
+        flow=self.closing_flow(parallel=True)
+        self.call(flow,gap=.3,goal=6.763,previous=.3,force=0.,target=0.)
+        for _ in range(12):
+            output,record=self.call(flow,gap=6.3,goal=.745,previous=7.235,force=0.,target=-.4)
+            self.assertEqual(flow.phase,'await_closing')
+            self.assertFalse(record['closing_takeover_ready'])
+            self.assertEqual(record['closing_start_command_mm'],7.235)
+            self.assertEqual(record['closing_min_command_mm'],43.6)
+            self.assertIn('等待模型张开',record['message'])
+            self.assertIsNone(flow.model_peak_mm)
+            self.assertIsNone(flow.closing_since)
+            self.assertAlmostEqual((output[6]-RAW_CLOSED[0])*1000,.745)
+        self.assertEqual(flow.transitions,[])
+
+    def test_closed_start_recovers_on_later_model_open_and_new_closing_intent(self):
+        for parallel in (False,True):
+            with self.subTest(parallel=parallel):
+                flow=self.closing_flow(parallel=parallel)
+                self.call(flow,gap=.3,goal=75.,previous=.3,force=0.,target=0.)
+                # 上一个不可接管周期的峰值不能跨越张开过程触发陈旧的闭合意图。
+                for _ in range(12):
+                    self.call(flow,gap=47.2,goal=50.,previous=50.,force=0.,target=-.4)
+                    self.assertEqual(flow.phase,'await_closing')
+                self.start_closing(flow)
+                self.assertEqual(flow.phase,'preclosing' if parallel else 'acquiring')
+
+    def test_unusable_previous_command_cancels_partly_confirmed_closing_intent(self):
+        flow=self.closing_flow(parallel=True)
+        self.call(flow,gap=75.,goal=75.,previous=75.,force=0.,target=0.)
+        for _ in range(4):self.call(flow,gap=50.,goal=50.,previous=50.,force=0.,target=-.4)
+        self.assertIsNotNone(flow.closing_since)
+        self.call(flow,gap=5.,goal=.7,previous=7.,force=0.,target=-.4)
+        self.assertIsNone(flow.closing_since)
+        self.assertIsNone(flow.model_peak_mm)
+        for _ in range(10):self.call(flow,gap=50.,goal=50.,previous=50.,force=0.,target=-.4)
+        self.assertEqual(flow.phase,'await_closing')
+
+    def test_entry_allows_verified_endpoint_without_an_actual_opening_window(self):
+        flow=self.closing_flow(parallel=True)
+        self.call(flow,gap=3.,goal=75.,previous=43.6,force=0.,target=0.)
+        for _ in range(6):
+            output,record=self.call(flow,gap=3.,goal=50.,previous=43.6,force=0.,target=-.4)
+        self.assertEqual(flow.phase,'preclosing')
+        self.assertTrue(record['closing_takeover_ready'])
+        self.assertAlmostEqual((output[6]-RAW_CLOSED[0])*1000,43.6)
+        self.assertFalse(record['absolute_opening_gate_applied'])
+
+    def test_preclose_still_refuses_out_of_range_command_after_valid_entry(self):
+        flow=self.closing_flow(parallel=True);self.start_closing(flow)
+        with self.assertRaisesRegex(GraspFlowRefused,'上一条指令 7.235 mm，闭合终点 43.600 mm'):
+            self.call(flow,gap=6.3,goal=.745,previous=7.235,force=0.,target=-.4)
+
     def start_closing(self,flow,**changes):
         self.call(flow,gap=75.,goal=75.,previous=75.,force=0.,target=0.)
         values=dict(gap=47.2,goal=50.,previous=44.8,force=0.,target=-.4)

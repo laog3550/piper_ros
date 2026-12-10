@@ -80,7 +80,10 @@ class PendingSlot:
         self._value=None
 
     def put(self,value):
-        with self._lock:self._value=value
+        with self._lock:
+            overwritten=self._value is not None
+            self._value=value
+            return overwritten
 
     def take(self):
         with self._lock:
@@ -112,12 +115,18 @@ class AsyncChunkPipeline:
         self._error=None
         self._stats_lock=threading.Lock()
         self.inference_calls=0
+        self.overwritten_pending_chunks=0
         self.dropped_stale_chunks=0
         self.rejected_stale_chunks=0
 
     @property
     def error(self):
         return self._error
+
+    def statistics(self):
+        with self._stats_lock:
+            return {key:getattr(self,key) for key in ('inference_calls','overwritten_pending_chunks',
+                    'dropped_stale_chunks','rejected_stale_chunks')}
 
     def start(self):
         if self._thread is not None:raise RuntimeError('异步推理已经启动')
@@ -138,8 +147,10 @@ class AsyncChunkPipeline:
                 if self.stop_event.is_set():break
                 pending=self._infer(observation)
                 if self.stop_event.is_set():break
-                self._slot.put(pending)
-                with self._stats_lock:self.inference_calls+=1
+                overwritten=self._slot.put(pending)
+                with self._stats_lock:
+                    self.inference_calls+=1
+                    self.overwritten_pending_chunks+=int(bool(overwritten))
         except BaseException as error:
             self._error=error
             self.stop_event.set()

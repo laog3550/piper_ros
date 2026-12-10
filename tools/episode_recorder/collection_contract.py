@@ -14,7 +14,7 @@ ARM_TOPICS = {arm: {"master_target": f"/piper_vector/{arm}/master_target",
                     "slave_feedback": f"/piper_vector/{arm}/slave_feedback"}
               for arm in ("left", "right")}
 COLLECTION_VERSION_FILES = {
-    "calibration_version": "collection_camera_info_snapshot.20261119_top30_v3.json",
+    "calibration_version": "collection_camera_info_snapshot.20261210_top30_v2.json",
     "data_convention_version": "collection_data_convention.20261105.json",
 }
 

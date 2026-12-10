@@ -104,6 +104,16 @@ def check_runtime_publishers(profile,actual):
         raise ValueError('相机发布者与本次推理来源记录不一致：相机进程可能已重启，须重新只读核对')
 
 
+def advance_stream_deadline(previous,now,period):
+    """按采集起点推进固定节拍，超时则跳过错过的节拍，避免积压补采。"""
+    if not all(np.isfinite(value) for value in (previous,now,period)) or period<=0:
+        raise ValueError('观测流节拍参数无效')
+    deadline=previous+period
+    if deadline<=now:
+        deadline+=(int((now-deadline)/period)+1)*period
+    return deadline
+
+
 def main():
     import rclpy
     from rclpy.node import Node
@@ -220,6 +230,7 @@ def main():
                 subscriptions.append(node.create_subscription(PiperDirectCanFrame,f'/piper_direct/{arm}/slave_feedback',lambda msg,a=arm:effort_callback(a,msg),qos_profile_sensor_data))
         stream_end=time.monotonic()+args.stream_seconds
         sequence=0
+        next_capture_at=None
         diagnostic_at=0.
         publishers=None;publisher_check_at=0
         while True:
@@ -269,6 +280,7 @@ def main():
             state=model_state_from_can_feedback(can_state).astype(np.float32)
             saved = time.time_ns()
             captured_monotonic_ns=time.monotonic_ns()
+            if next_capture_at is None:next_capture_at=captured_monotonic_ns/1e9
             reference_monotonic_ns=captured_monotonic_ns-(saved-reference)
             oldest_source_monotonic_ns=captured_monotonic_ns-(saved-min(all_times))
             arrays = {'state':state,'can_feedback_state':can_state,
@@ -300,7 +312,8 @@ def main():
             temporary=output/'latest.tmp.json'
             temporary.write_text(json.dumps(pointer,ensure_ascii=False)+'\n');temporary.replace(output/'latest.json')
             sequence+=1
-            until=time.monotonic()+args.stream_period_ms/1000
+            until=advance_stream_deadline(next_capture_at,time.monotonic(),args.stream_period_ms/1000)
+            next_capture_at=until
             while time.monotonic()<min(until,stream_end):rclpy.spin_once(node,timeout_sec=.005)
             if time.monotonic()>=stream_end:break
     finally:

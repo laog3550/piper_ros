@@ -58,5 +58,5 @@
   "startup_timeout_sec": 15,
   "camera_sync_startup_sec": 5.0,
   "gripper_calibration_path": "config/gripper_collection_calibration.20261112.json",
-  "camera_profile_path": "config/camera_source_profile.20261119_top30_v3.json"
+  "camera_profile_path": "config/camera_source_profile.20261210_top30_v2.json"
 }

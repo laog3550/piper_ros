@@ -1891,7 +1891,12 @@ def serve(config):
                     response = {"ok": True, "result": result}
                 except (ValueError, OSError, KeyError, json.JSONDecodeError) as error:
                     response = {"ok": False, "error": str(error)}
-                connection.sendall(json.dumps(response, ensure_ascii=False).encode())
+                try:
+                    connection.sendall(json.dumps(response, ensure_ascii=False).encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    # A preview/status client can disconnect while a long request
+                    # finishes. Its lost reply must not terminate the recorder.
+                    pass
     finally:
         server.close()
         path.unlink(missing_ok=True)

@@ -26,6 +26,11 @@ def load_policy(profile_path=ROOT/'config/pi05_checkpoint17999_runtime.json',*,p
     def notify(stage,**details):
         if progress is not None:progress(stage,**details)
     profile=json.loads(Path(profile_path).read_text())
+    backend=profile.get('backend','openpi')
+    if backend=='lerobot_pi05':
+        from load_lerobot_pi05_policy import load_lerobot_policy
+        return load_lerobot_policy(profile,progress=progress),profile
+    if backend!='openpi':raise ValueError('未知模型加载后端：'+str(backend))
     spec=runtime_control_spec(profile)
     checkpoint=Path(profile['checkpoint']).resolve()
     source=Path(profile['openpi_root']).resolve()
@@ -87,3 +92,20 @@ def load_policy(profile_path=ROOT/'config/pi05_checkpoint17999_runtime.json',*,p
         output_transforms=[transforms.Unnormalize(stats,use_quantiles=True),PiperOutputs('bimanual',**adapter_args)],
         sample_kwargs={'num_steps':10},metadata={'checkpoint':str(checkpoint),'arm_mode':'BIMANUAL','gripper_space':'raw',**spec})
     return policy,profile
+
+
+def reset_policy_rng(policy,seed):
+    """预热后恢复采样种子，按实际模型后端处理。"""
+    reset=getattr(policy,'reset_rng',None)
+    if callable(reset):
+        reset(seed)
+    else:
+        import jax
+        policy._rng=jax.random.key(seed)
+
+
+def policy_device(policy):
+    description=getattr(policy,'device_description',None)
+    if description is not None:return description
+    import jax
+    return str(jax.devices()[0])

@@ -7,12 +7,49 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock,patch
+import numpy as np
 
-from capture_pi05_live import ROLES,ROOT,DEFAULT_CAMERA_PROFILE,input_status,local_profile,check_runtime_publishers
+from capture_pi05_live import (ROLES,ROOT,DEFAULT_CAMERA_PROFILE,input_status,local_profile,
+                               check_runtime_publishers,advance_stream_deadline)
 import run_pi05_real_timed as runner
 
 
 class LiveStreamTests(unittest.TestCase):
+    def test_capture_schedule_does_not_add_file_processing_time_to_period(self):
+        scheduled = 0.
+        for index in range(1, 101):
+            scheduled = advance_stream_deadline(scheduled, scheduled+.023, .1)
+            self.assertAlmostEqual(scheduled, index*.1)
+
+    def test_capture_stall_skips_missed_ticks_without_backlog_or_burst(self):
+        self.assertAlmostEqual(advance_stream_deadline(1., 1.35, .1), 1.4)
+        self.assertAlmostEqual(advance_stream_deadline(1.4, 1.42, .1), 1.5)
+        for previous, now, period in ((np.nan, 1., .1), (0., np.inf, .1), (0., 0., 0.)):
+            with self.assertRaises(ValueError):advance_stream_deadline(previous, now, period)
+
+    def test_observation_hash_and_decode_use_one_read_of_the_same_bytes(self):
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/'observation.npz'
+            arrays={'state':np.arange(16,dtype=np.float32),'prompt':np.asarray('测试任务'),
+                    **{role:np.zeros((8,12,3),np.uint8) for role in ('top_rgb','left_wrist_rgb','right_wrist_rgb')}}
+            np.savez(path,**arrays)
+            content=path.read_bytes();digest=hashlib.sha256(content).hexdigest()
+            with patch.object(Path,'read_bytes',return_value=content) as read:
+                obs=runner.load_observation(path,digest)
+            read.assert_called_once_with()
+            np.testing.assert_array_equal(obs['state'],arrays['state'])
+            self.assertEqual(obs['prompt'],'测试任务')
+            for role,value in obs['images'].items():np.testing.assert_array_equal(value,arrays[role])
+            with self.assertRaisesRegex(ValueError,'摘要不匹配'):runner.load_observation(path,'0'*64)
+
+    def test_observation_freshness_can_expire_during_load_and_prefers_monotonic_time(self):
+        captured={'oldest_source_timestamp_ns':100,'oldest_source_monotonic_ns':1_000_000_000}
+        self.assertTrue(runner.observation_is_fresh(captured,now_ns=999_000_000_000,now_monotonic_ns=1_170_000_000))
+        self.assertTrue(runner.observation_is_fresh(captured,now_ns=0,now_monotonic_ns=1_180_000_000))
+        self.assertFalse(runner.observation_is_fresh(captured,now_ns=0,now_monotonic_ns=1_181_000_000))
+        self.assertFalse(runner.observation_is_fresh(captured,now_ns=0,now_monotonic_ns=999_000_000))
+        self.assertTrue(runner.observation_is_fresh({'oldest_source_timestamp_ns':100},now_ns=180_000_100,now_monotonic_ns=0))
+
     def test_fresh_grasp_progress_explains_deliberate_joint_hold(self):
         with TemporaryDirectory() as directory:
             path=Path(directory)/'progress.json'

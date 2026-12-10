@@ -21,9 +21,12 @@ from pi05_gripper_control import (add_gripper_arguments,
                                   gripper_control_from_args, gripper_feedback, configure_gripper_execution)
 from pi05_gripper_diagnostics import summarize_coordination
 from pi05_trajectory_journal import TrajectoryJournal
-from pi05_motion_handoff import VelocityContinuousTransition,InactiveArmHold
+from pi05_motion_handoff import VelocityContinuousTransition,InactiveArmHold,ReturnedArmHold
+from pi05_action_interpolation import ActionInterpolator
+from pi05_control_diagnostics import ControlTiming
+from pi05_can_journal import CanFrameJournal
 from pi05_grasp_flow import add_grasp_flow_arguments,grasp_flow_from_args
-from pi05_chunk_guard import (Limiter,validate,desired_at,gripper_command_counts,JOINTS,RAW_CLOSED,
+from pi05_chunk_guard import (Limiter,validate,gripper_command_counts,JOINTS,RAW_CLOSED,
                              EXECUTION_MODES,execution_actions,validate_execution_packet,
                              model_state_from_can_feedback)
 from pi05_timed_guard import DEFAULT,load_guard,effective_limits,validate_packet,state_deviation_limit_deg
@@ -36,6 +39,8 @@ def atomic(path,value):
 
 
 class ControlledArm(GripperSession):
+    async_can_log=True
+    fast_can_receive=True
     def __init__(self,port,directory):
         super().__init__(port,directory)
         self.tracking_deviation_deg=3.
@@ -46,7 +51,7 @@ class ControlledArm(GripperSession):
             if len(frame.data)!=8:raise Refused('末端位姿反馈长度无效')
             self.end_pose_parts[frame.arbitration_id]=[
                 int.from_bytes(frame.data[i:i+4],'big',signed=True)/1000 for i in (0,4)]
-            self.end_pose_seen[frame.arbitration_id]=time.monotonic()-max(0.,time.time()-frame.timestamp)
+            self.end_pose_seen[frame.arbitration_id]=self.last_frame_source_monotonic
     def get_end_pose(self):
         if (len(self.end_pose_parts)!=3 or max(time.monotonic()-t for t in self.end_pose_seen.values())>.08
                 or max(self.end_pose_seen.values())-min(self.end_pose_seen.values())>.02):
@@ -79,7 +84,8 @@ def main():
     if not np.isfinite(args.duration_seconds) or args.duration_seconds<.1:
         parser.error('连续运动时长须为不小于 0.1 秒的有限数值')
     guard,guard_sha=load_guard(args.guard_profile)
-    if (grasp_flow is not None and grasp_flow.settings.get('hold_inactive_arm_until_released')
+    if (grasp_flow is not None and (grasp_flow.settings.get('hold_inactive_arm_until_released')
+            or grasp_flow.return_wait_config is not None)
             and guard.get('chunk_transition_seconds',0.)<=0):
         raise ValueError('阶段保持恢复双臂需要启用连续动作块过渡')
     profile_path=args.profile.resolve()
@@ -97,19 +103,21 @@ def main():
             'status':'preparing','motion_cycles':0,'execution_mode':args.execution_mode,'guard':guard,'guard_sha256':guard_sha,
             'gripper_control':gripper_control.metadata()}
     current=None;right_hold=None;right_hold_effort=None;actual_samples=[];right_command_counts=set();journal=None
-    stage_hold=None
+    stage_hold=None;return_hold=None
     accepted_chunks=[];rejected_chunks=[];first_command_ns=None;last_command_ns=None
     held_chunks=[];grasp_record=None;failure_sample=None
+    max_control_dt=0.
+    timing=ControlTiming(time);timing.mark('preparing')
     result['grasp_flow']=None if grasp_flow is None else grasp_flow.metadata()
     def pump(seconds):
         deadline=time.monotonic()+seconds
         while time.monotonic()<deadline:
             received=False
             for arm in arms:
-                for _ in range(64):
-                    frame=arm.bus.recv(timeout=0)
-                    if frame is None:break
-                    received=True;arm.process(frame)
+                # 小批次交替接收，防止一侧长时间占用另一侧的反馈预算。
+                for _ in range(8):
+                    if not arm.receive(timeout=0):break
+                    received=True
             if not received:time.sleep(min(.0005,max(0,deadline-time.monotonic())))
     def actual_state():
         values=[]
@@ -123,6 +131,9 @@ def main():
         if stage_hold is not None and stage_hold.active:
             if not np.array_equal(state[stage_hold.indices],stage_hold.target[stage_hold.indices]):
                 raise Refused('空闲臂目标偏离本阶段锁定的保持目标')
+        if return_hold is not None and return_hold.active:
+            if not np.array_equal(state[return_hold.indices],return_hold.target):
+                raise Refused('回撤后等待的关节目标偏离锁定目标')
         if right_hold is not None:
             if (not np.array_equal(state[7:13],right_hold[:6])
                     or gripper_command_counts(state[13],1)!=gripper_command_counts(right_hold[6],1)):
@@ -271,6 +282,8 @@ def main():
         if grasp_flow is not None and grasp_flow.settings.get('hold_inactive_arm_until_released'):
             # 锁定经过指令限位投影后的起始目标；后续观测不能改写它。
             stage_hold=InactiveArmHold(limiter.position,active_side=grasp_flow.side)
+        if grasp_flow is not None and grasp_flow.return_wait_config is not None:
+            return_hold=ReturnedArmHold(grasp_flow.return_wait_config,side=grasp_flow.side,dim=current.size)
         configure_gripper_execution(gripper_control,current,speed_limit_mm_s=guard['gripper_velocity_mm_s'],
             excursion_mm=guard['gripper_excursion_mm'],execution_mode=args.execution_mode,
             disabled_contact_sides=(() if grasp_flow is None else (grasp_flow.arm,))+
@@ -280,22 +293,31 @@ def main():
                 excursion_mm=guard['gripper_excursion_mm'],speed_limit_mm_s=guard['gripper_velocity_mm_s'])
         # 新块继承上一周期实际下发的位置和速度，偏置使用三次 Hermite 过渡。
         transition_seconds=guard.get('chunk_transition_seconds',0.)
-        transition=VelocityContinuousTransition(transition_seconds) if transition_seconds>0 else None
-        resume_transition=None
+        interpolation=guard.get('joint_interpolation','linear')
+        action_curve=ActionInterpolator(actions,state,interpolation)
+        transition=VelocityContinuousTransition(transition_seconds,interpolation=interpolation) if transition_seconds>0 else None
+        resume_transitions={}
         last_command_velocity=np.zeros_like(limiter.position)
         def effective_motion(value):
-            return value if stage_hold is None else stage_hold.apply(value)
+            value=value if stage_hold is None else stage_hold.apply(value)
+            return value if return_hold is None else return_hold.apply(value)
         def begin_transition(anchor_time):
-            nonlocal resume_transition
-            resume_transition=None
+            resume_transitions.clear()
             if transition is None:return 0.
             transition.begin(effective_motion(actions),effective_motion(state),reference/1e9,
                 position=limiter.position,velocity=last_command_velocity,anchor_time=anchor_time)
             return float(np.rad2deg(np.max(abs(transition.offset[JOINTS]))))
-        initial_offset=limiter.position-effective_motion(desired_at(actions,state,elapsed))
+        def resume_arm(hold,anchor_time):
+            curve=VelocityContinuousTransition(transition_seconds,interpolation=interpolation)
+            curve.begin(effective_motion(actions),effective_motion(state),reference/1e9,position=limiter.position,
+                velocity=last_command_velocity,anchor_time=anchor_time)
+            resume_transitions[hold.arm]=(hold.indices,curve)
+            return curve
+        initial_offset=limiter.position-effective_motion(action_curve.position(elapsed))
         result.update(status='executing',checkpoint=expected,input_state=observed_state.tolist(),
                       interpolation_state=state.tolist(),initial_actual=current.tolist(),chunk_transition_seconds=transition_seconds,
                       chunk_transition_method='position_velocity_hermite' if transition is not None else 'disabled',
+                      joint_interpolation=interpolation,
                       joint_command_lower_rad=limiter.command_lower.tolist(),joint_command_upper_rad=limiter.command_upper.tolist(),
                       initial_seam_offset_deg=0. if transition is None else float(np.rad2deg(np.max(abs(initial_offset[JOINTS])))),
                       effective_first_action=actions[0].tolist(),effective_max_joint_delta_deg=float(np.rad2deg(np.max(abs(actions[:,JOINTS]-state[JOINTS])))),
@@ -305,15 +327,17 @@ def main():
         start_mono=time.monotonic();last_cycle=start_mono-.02
         begin_transition(last_cycle)
         atomic(output/'started.json',{'started_monotonic':start_mono,'deadline_monotonic':start_mono+args.duration_seconds,'duration_seconds':args.duration_seconds})
-        first_command_ns=None;last_command_ns=None;max_control_dt=0.
+        first_command_ns=None;last_command_ns=None
         frozen_elapsed=elapsed;frozen_model=None;last_valid_packet=time.monotonic();last_grasp_phase=None
         last_grasp_progress_write=float('-inf')
         while True:
             now_mono=time.monotonic();elapsed=(time.monotonic_ns()-reference)/1e9
             if now_mono-start_mono>=args.duration_seconds:break
+            timing.begin_cycle()
             incoming=json.loads((output/'request.json').read_text())
             if incoming['sequence']<last_received_sequence:raise Refused('收到回退的动作块序号')
             if incoming['sequence']>last_received_sequence:
+                timing.mark('packet_load_and_ack')
                 packet,last_received_sequence=receive_packet(last_received_sequence)
                 if packet is not None:
                     new_request,new_actions,new_state,feedback,new_reference,new_elapsed,new_sequence=packet
@@ -329,9 +353,11 @@ def main():
                             if right_hold_effort is not None:new_state[15]=right_hold_effort
                             new_actions=execution_actions(new_actions,new_state,args.execution_mode)
                         actions,state=new_actions,new_state
+                        action_curve=ActionInterpolator(actions,state,interpolation)
                         seam_offset_deg=begin_transition(last_cycle)
                         accepted_chunks.append({'sequence':sequence,'source_age_ms':source_age_ms(request),'projection_count':request['projection_count'],'seam_offset_deg':seam_offset_deg})
                         atomic(output/'accepted.json',{'sequence':sequence})
+            timing.mark('feedback_check')
             now_ns=time.monotonic_ns();now_mono=now_ns/1e9
             if now_mono-start_mono>=args.duration_seconds:break
             paused=grasp_flow is not None and grasp_flow.blocks_motion
@@ -345,21 +371,28 @@ def main():
             last_cycle=now_mono
             actual=sample_actual()
             feedback=gripper_feedback(arms)
+            timing.mark('trajectory_and_grasp')
             if np.max(abs(actual[JOINTS]-current[JOINTS]))>np.deg2rad(guard['joint_excursion_deg']+1):
                 raise Refused('实际关节偏移超过本次测试范围')
-            model_desired=frozen_model.copy() if paused else desired_at(actions,state,elapsed)
+            if return_hold is not None:
+                event=return_hold.update(grasp_flow.phase,now_mono,sequence,actual,limiter.position,
+                    actions,state,elapsed)
+                if event=='resumed':resume_arm(return_hold,command_anchor_time)
+            model_desired=frozen_model.copy() if paused else action_curve.position(elapsed)
             transition_weight=0.;desired=effective_motion(model_desired)
             if transition is not None and not paused:
                 transition_weight=transition.weight(now_mono)
                 desired=transition.apply(desired,now_mono)
-                if resume_transition is not None:
-                    resumed=resume_transition.apply(effective_motion(model_desired),now_mono)
-                    desired[stage_hold.indices]=resumed[stage_hold.indices]
-                    transition_weight=max(transition_weight,resume_transition.weight(now_mono))
+                for indices,curve in resume_transitions.values():
+                    resumed=curve.apply(effective_motion(model_desired),now_mono)
+                    desired[indices]=resumed[indices]
+                    transition_weight=max(transition_weight,curve.weight(now_mono))
             control_dt=min(.04,max(.001,dt))
             grasp_phase_changed=False
             if grasp_flow is not None:
-                failure_sample={'model_desired':model_desired.tolist(),'actual':actual.tolist(),'feedback':feedback}
+                failure_sample={'model_desired':model_desired.tolist(),'actual':actual.tolist(),'feedback':feedback,
+                                'previous_can_mm':gripper_control.contact.previous[grasp_flow.arm],
+                                'minimum_command_mm':grasp_flow.v['min_command_mm']}
                 desired,grasp_record=grasp_flow.step(desired,actual,limiter.position,feedback,
                     previous_can_mm=gripper_control.contact.previous[grasp_flow.arm],
                     now=now_mono,dt=control_dt,model_intent=model_desired)
@@ -373,17 +406,19 @@ def main():
                 if stage_hold is not None and stage_hold.release(grasp_flow.phase,now_mono):
                     # released 才交回另一臂；从最后保持位置及零速度平滑接入当前模型块。
                     # 抓取侧的过渡继续运行，只为刚恢复的一侧建立新的过渡。
-                    resume_transition=VelocityContinuousTransition(transition_seconds)
-                    resume_transition.begin(actions,state,reference/1e9,position=limiter.position,
-                        velocity=last_command_velocity,anchor_time=command_anchor_time)
-                    resumed=resume_transition.apply(model_desired,now_mono)
+                    curve=resume_arm(stage_hold,command_anchor_time)
+                    resumed=curve.apply(effective_motion(model_desired),now_mono)
                     desired=desired.copy();desired[stage_hold.indices]=resumed[stage_hold.indices]
-                    transition_weight=max(transition_weight,resume_transition.weight(now_mono))
+                    transition_weight=max(transition_weight,curve.weight(now_mono))
                     if gripper_control.contact is not None:
                         gripper_control.contact.disabled.discard(stage_hold.arm)
             desired=effective_motion(desired)
             if stage_hold is not None and grasp_record is not None:
                 grasp_record.update(idle_arm_side=stage_hold.side,idle_arm_held=stage_hold.active)
+            if return_hold is not None and grasp_record is not None:
+                grasp_record.update(return_hold_phase=return_hold.phase,return_hold_side=return_hold.side)
+                if return_hold.active:
+                    grasp_record.update(idle_arm_side=return_hold.side,idle_arm_held=True)
             previous_command=limiter.position.copy()
             applied=limiter.step(desired,min(.04,max(.001,dt)))
             if grasp_flow is not None and grasp_flow.parallel:
@@ -394,8 +429,13 @@ def main():
                     joint_upper=np.minimum(limiter.command_upper[index:index+6],limiter.initial[offset:offset+6]+limiter.radius[offset:offset+6]))
                 limiter.position[:]=applied
                 grasp_record.update(motion_record)
+            # 回撤后的保持只锁定已下发的六关节位置，不覆盖夹爪动作或力矩。
+            if return_hold is not None and return_hold.active:
+                applied=return_hold.apply(applied);limiter.position[:]=applied
             last_command_velocity=(applied-previous_command)/max(.001,dt)
+            timing.mark('can_send')
             gripper_commands=command(applied,min(.04,max(.001,dt)))
+            timing.mark('progress_publish')
             if grasp_flow is not None:
                 grasp_record['command_can_mm']=gripper_commands[grasp_flow.arm]['position_m']*1000
                 grasp_record['updated_monotonic_ns']=time.monotonic_ns()
@@ -406,16 +446,21 @@ def main():
             if first_command_ns is None:first_command_ns=command_ns
             last_command_ns=command_ns
             result['motion_cycles']+=1
+            timing.mark('trajectory_enqueue')
             trajectory.append({'motion_elapsed_s':now_mono-start_mono,'chunk_sequence':sequence,'elapsed_s':elapsed,
                                'chunk_desired':model_desired.tolist(),'transition_weight':transition_weight,
                                'desired':desired.tolist(),'applied':applied.tolist(),'actual':actual.tolist(),
                                'command_velocity':last_command_velocity.tolist(),
+                               'control_timing_ms':timing.cycle_snapshot(),
                                'gripper_command':gripper_commands,'gripper_feedback':feedback})
             if stage_hold is not None:trajectory[-1]['arm_stage_hold']=stage_hold.record()
+            if return_hold is not None:trajectory[-1]['post_release_arm_hold']=return_hold.record()
             if grasp_flow is not None:
                 trajectory[-1]['grasp_flow']=grasp_record
             journal.append(trajectory[-1])
+            timing.mark('feedback_pump')
             pump(max(.001,.02-(time.monotonic()-now_mono)))
+        timing.end_cycle();timing.mark('final_feedback')
         if grasp_flow is not None and (grasp_flow.blocks_motion or grasp_flow.phase in ('preclosing','acquiring','await_fresh')):
             raise Refused('本次时长结束时仍在等待稳定夹持或新推理，未完成抓取放行')
         if grasp_flow is not None and grasp_flow.phase=='releasing':
@@ -437,13 +482,19 @@ def main():
                       final_actual_joint_delta_deg=np.rad2deg(actual_state()[JOINTS]-current[JOINTS]).tolist())
     except (Exception,KeyboardInterrupt) as exc:
         result.update(status='stopped',passed=False,error=f'{type(exc).__name__}: {exc}')
+        result['control_timing']=timing.snapshot()
         if grasp_flow is not None:result['grasp_flow_failure_sample']=failure_sample
         print(json.dumps({'controller_error':result['error']},ensure_ascii=False),flush=True)
     finally:
+        if 'control_timing' not in result:result['control_timing']=timing.snapshot()
+        result['max_control_dt_ms']=max_control_dt*1000
+        result['can_diagnostics']={side:arm.diagnostics() for side,arm in zip(('left','right'),arms)}
         if journal is not None:
             result['trajectory_journal']=journal.close()
             if result['trajectory_journal']['error']:
-                result.update(status='stopped',passed=False,error='增量轨迹持久化失败：'+result['trajectory_journal']['error'])
+                result.update(status='stopped',passed=False)
+                result['trajectory_log_error']='增量轨迹持久化失败：'+result['trajectory_journal']['error']
+                if not result.get('error'):result['error']=result['trajectory_log_error']
         if current is not None and actual_samples:
             samples=np.asarray(actual_samples)
             result['actual_motion']={side:{
@@ -457,6 +508,7 @@ def main():
                 'max_commanded_joint_delta_deg':float(np.rad2deg(max(
                     (np.max(abs(np.asarray(row['applied'])[7:13]-right_hold[:6])) for row in trajectory),default=0)))}
         if stage_hold is not None:result['arm_stage_hold']=stage_hold.record()
+        if return_hold is not None:result['post_release_arm_hold']=return_hold.record()
         result['accepted_chunks']=accepted_chunks
         if grasp_flow is not None:
             result['grasp_flow_final_phase']=grasp_flow.phase
@@ -469,7 +521,24 @@ def main():
         result['finished_at_ns']=time.time_ns()
         result['can_error_frames']=sum(arm.errors for arm in arms)
         result['tx_count']={side:dict(arm.tx_count) for side,arm in zip(('left','right'),arms)}
-        for arm in arms:arm.bus.shutdown();arm.log.close()
+        result['can_frame_journals']={}
+        for side,arm in zip(('left','right'),arms):
+            try:arm.bus.shutdown()
+            except Exception as exc:
+                message=f'CAN 关闭失败：{type(exc).__name__}: {exc}'
+                result.setdefault('can_shutdown_errors',{})[side]=message
+                result.update(status='stopped',passed=False)
+                if not result.get('error'):result['error']=message
+            if isinstance(arm.log,CanFrameJournal):
+                log_result=arm.log.close()
+                result['can_frame_journals'][side]=log_result
+                if (log_result['error'] or not log_result['writer_finished']
+                        or log_result['durable_events']!=log_result['submitted_events']):
+                    result['can_log_error']=log_result['error'] or 'CAN 日志尚未完整持久化'
+                    if not result.get('error'):
+                        result.update(status='stopped',passed=False,error=result['can_log_error'])
+                    else:result.update(status='stopped',passed=False)
+            else:arm.log.close()
         for lease in leases:lease.release()
         try:
             result['gripper_coordination']=summarize_coordination(trajectory,gripper_control.metadata())

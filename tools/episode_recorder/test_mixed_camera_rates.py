@@ -13,7 +13,7 @@ BASE = 1_800_000_100_000_000_000
 RATES = {'top_rgb': 30, 'left_wrist_rgb': 15, 'right_wrist_rgb': 10}
 
 
-def mixed_episode(root, name, *, rates=None, delay=False, outage=False, transport_fault=False):
+def mixed_episode(root, name, *, rates=None, delay=False, outage=False, transport_fault=False, camera_offsets=None):
     rates = rates or RATES
     path = root / name
     path.mkdir()
@@ -56,7 +56,7 @@ def mixed_episode(root, name, *, rates=None, delay=False, outage=False, transpor
         topic = converter.CAMERAS[role]
         camera_stamps[topic] = []
         for index in range(4 * fps + 1):
-            ns = BASE + round(index * 1e9 / fps)
+            ns = BASE + round(index * 1e9 / fps) + (camera_offsets or {}).get(role, 0)
             if outage and role == 'left_wrist_rgb' and BASE + 1_400_000_000 <= ns <= BASE + 1_800_000_000:
                 continue
             camera_stamps[topic].append(ns)
@@ -142,6 +142,19 @@ def test_receive_delay_does_not_replace_image_headers(tmp_path):
     _, delayed_frames = read(delayed)
     assert [f['__source_header_ns__'] for f in frames] == [f['__source_header_ns__'] for f in delayed_frames]
     assert all(np.array_equal(a['action'], b['action']) for a, b in zip(frames, delayed_frames))
+
+
+def test_exact_40ms_candidate_uses_earlier_strictly_valid_real_bundle(tmp_path):
+    path, _, _ = mixed_episode(tmp_path, 'strict_boundary',
+        rates={'top_rgb':30,'left_wrist_rgb':15,'right_wrist_rgb':30},
+        camera_offsets={'left_wrist_rgb':-6_666_667})
+    meta, frames = read(path)
+    selected, coverage = select(meta, frames)
+    frame = next(f for f in selected if f['__target_timestamp_ns__']==BASE+100_000_000)
+    assert frame['__alignment__']['reference_timestamp_ns']==BASE+66_666_667
+    assert meta['_quality']['max_selected_camera_skew_ns']<40_000_000
+    assert meta['_quality']['max_selected_source_skew_ns']<40_000_000
+    assert coverage['window_count']>=16
 
 
 def test_mixed_rates_do_not_stitch_across_an_image_outage(tmp_path):

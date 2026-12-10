@@ -11,6 +11,7 @@
   "state_deviation_deg": 104.06561783101415,
   "tracking_deviation_deg": 20.81312356620283,
   "chunk_transition_seconds": 0.3,
+  "joint_interpolation": "monotone_cubic",
   "command_limit_margin_deg": 0.2,
   "joint_limit_margins_deg": [0.2, 0.2, 0.2, 0.2, 2.5, 0.2],
   "feedback_limit_tolerance_deg": 0.2,

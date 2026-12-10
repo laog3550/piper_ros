@@ -6,6 +6,9 @@ import can
 from pi05_recorder_gate import RecorderStatusError,require_recorder_idle
 from piper.piper_feedback import JOINT_COMMAND_LIMITS_DEG,decode,decode_joint_angles,decode_joint_limit
 from piper.piper_two_can_align import encode_joint_targets
+from pi05_can_journal import CanFrameJournal
+from pi05_can_diagnostics import CanReceiveDiagnostics
+from pi05_socketcan_receive import SocketcanNonblockingReader
 
 
 class Refused(RuntimeError):
@@ -18,6 +21,8 @@ def recorder_idle():
 
 
 class Session:
+    async_can_log = False
+    fast_can_receive = False
     MOTION_CTRL_2_PAYLOAD = bytes.fromhex('01 01 64 ad 00 00 00 00')
     # 当前姿态允许越过指令限位的余量，默认 0 即严格拒绝。只有回位初始化会放宽：
     # 失能或故障后整臂会落到机械限位上，落点可能比驱动 flash 的限位低零点几度，
@@ -27,6 +32,7 @@ class Session:
     def __init__(self, port, directory, delta=0.3, duration=4.0):
         self.bus = can.Bus(interface='socketcan', channel=port,
                            receive_own_messages=False)
+        self._nonblocking_reader=(SocketcanNonblockingReader.from_bus(self.bus) if self.fast_can_receive else None)
         self.started = time.monotonic()
         self.counts = Counter()
         self.angles = {}
@@ -44,26 +50,80 @@ class Session:
         self.duration = duration
         self.last_target = None
         self.tx_count = Counter()
-        self.log = (directory / 'frames.jsonl').open('x')
+        self.port = port
+        self.receive_diagnostics = CanReceiveDiagnostics(port)
+        self._receive_context = None
+        self.last_frame_source_monotonic = None
+        self.max_send_call_ms = 0.
+        try:
+            self.log = (CanFrameJournal(directory / 'frames.jsonl') if self.async_can_log
+                        else (directory / 'frames.jsonl').open('x'))
+        except BaseException:
+            self.bus.shutdown()
+            raise
+
+    def _log_frame(self, row):
+        if isinstance(self.log, CanFrameJournal):
+            try:self.log.append(row)
+            except RuntimeError as exc:raise Refused(str(exc)) from exc
+        else:
+            self.log.write(json.dumps(row)+'\n')
+
+    def receive(self, timeout=0.):
+        """在 recv 返回处取时间，保留排队年龄和随后处理延迟的区别。"""
+        began = time.monotonic()
+        reader=getattr(self,'_nonblocking_reader',None)
+        frame = reader.receive() if reader is not None and timeout==0 else self.bus.recv(timeout=timeout)
+        finished = time.monotonic()
+        wall = time.time()
+        context = self.receive_diagnostics.poll(began, finished, wall)
+        if frame is None:return False
+        self._receive_context = context
+        try:self.process(frame)
+        finally:self._receive_context = None
+        return True
+
+    def diagnostics(self):
+        return {**self.receive_diagnostics.snapshot(), 'max_send_call_ms': self.max_send_call_ms,
+                'python_can_version':getattr(can,'__version__','unknown'),
+                'receive_backend':('socketcan_recvmsg_nonblocking' if getattr(self,'_nonblocking_reader',None) is not None else 'python_can')}
 
     def send(self, can_id, payload):
+        began = time.monotonic()
         self.bus.send(can.Message(arbitration_id=can_id, data=payload,
                                   is_extended_id=False), timeout=0.05)
+        finished = time.monotonic()
+        call_ms = (finished-began)*1000
+        self.max_send_call_ms = max(self.max_send_call_ms, call_ms)
         self.tx_count[f'0x{can_id:03X}'] += 1
-        self.log.write(json.dumps({'t':time.monotonic()-self.started,
-                                  'direction':'tx', 'id':can_id,
-                                  'data':bytes(payload).hex()})+'\n')
+        self._log_frame({'t':finished-self.started, 'direction':'tx', 'id':can_id,
+                         'data':bytes(payload).hex(), 'send_call_ms':call_ms,
+                         'sent_monotonic_ns':round(finished*1e9)})
 
     def process(self, frame):
         now = time.monotonic()
-        source_age = time.time() - float(frame.timestamp)
-        if not -0.005 <= source_age <= 0.08:
-            raise Refused(f'原始 CAN 帧时间无效或过期：{source_age:.3f}s')
+        wall = time.time()
+        event = self.receive_diagnostics.record(frame, now, wall, receive=self._receive_context)
+        source_age = None if event['source_age_ms'] is None else event['source_age_ms']/1000
+        # 被拒绝的帧也入日志并留在内存诊断中，不能先抛异常丢掉现场。
+        # 正常帧保留紧凑时序；慢帧保留完整现场，避免扩大高频日志的编码和存储开销。
+        slow = (not event['age_valid'] or (event['source_age_ms'] or 0.) >= 40.
+                or (event.get('poll_gap_ms') or 0.) >= 20. or (event.get('recv_call_ms') or 0.) >= 20.
+                or (event.get('receive_to_process_ms') or 0.) >= 20.)
+        row = dict(event) if slow else {key:event[key] for key in
+              ('id','data','error','source_timestamp_ns','age_valid')}
+        if not slow:
+            for key in ('source_age_ms','poll_gap_ms','recv_call_ms','receive_to_process_ms'):
+                value = event.get(key)
+                if value is not None:row[key] = round(value,6)
+        row.update(t=now-self.started-max(0., source_age or 0.), processed_t=now-self.started, direction='rx')
+        self._log_frame(row)
+        if not event['age_valid']:
+            age_text = '非有限' if source_age is None else f'{source_age:.3f}s'
+            raise Refused(f'原始 CAN 帧时间无效或过期：{age_text}（{self.port}，CAN ID=0x{frame.arbitration_id:03X}）')
         now -= max(0.0, source_age)
+        self.last_frame_source_monotonic = now
         cid, data = frame.arbitration_id, frame.data
-        self.log.write(json.dumps({'t':now-self.started, 'direction':'rx',
-                                  'id':cid, 'data':bytes(data).hex(),
-                                  'error':frame.is_error_frame})+'\n')
         if frame.is_error_frame:
             self.errors += 1
             raise Refused('收到 CAN 错误帧')
@@ -103,6 +163,9 @@ class Session:
                 self.process(frame)
 
     def check(self):
+        if isinstance(getattr(self,'log',None), CanFrameJournal):
+            try:self.log.check()
+            except RuntimeError as exc:raise Refused(str(exc)) from exc
         now = time.monotonic()
         if len(self.angles) != 6 or len(self.angle_seen) != 3:
             raise Refused('六关节角度不完整')
@@ -180,7 +243,8 @@ class GripperSession(Session):
             self.gripper = int.from_bytes(frame.data[:4], 'big', signed=True) * 1e-6
             self.gripper_effort_nm = int.from_bytes(frame.data[4:6], 'big', signed=True) * .001
             self.gripper_status = frame.data[6]
-            self.gripper_seen = time.monotonic() - max(0., time.time() - frame.timestamp)
+            source = getattr(self,'last_frame_source_monotonic',None)
+            self.gripper_seen = source if source is not None else time.monotonic() - max(0., time.time() - frame.timestamp)
 
     def check(self):
         super().check()

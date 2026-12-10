@@ -2,29 +2,97 @@
 """新 9999 的真机推理：异步生成动作块，持续刷新观测，运动时长可配置。"""
 import argparse
 from datetime import datetime
-import fcntl,hashlib,json,math,os,shutil
+import fcntl,hashlib,io,json,math,os,shutil
 from pathlib import Path
 import shlex,signal,subprocess,threading,time
 from zoneinfo import ZoneInfo
 import numpy as np
-from load_checkpoint17999_policy import load_policy, runtime_control_spec
+from load_checkpoint17999_policy import load_policy, runtime_control_spec, reset_policy_rng
 from capture_pi05_live import PROMPT,DEFAULT_CAMERA_PROFILE,local_profile
 from pi05_async_inference import AsyncChunkPipeline,PendingChunk,wait_for_acceptance,fresh_for_handoff
-from pi05_chunk_guard import JOINTS
+from pi05_chunk_guard import JOINTS,LOWER,UPPER,validate,ActionValidationError
 from pi05_gripper_control import add_gripper_arguments,gripper_control_from_args
 from pi05_grasp_flow import add_grasp_flow_arguments,grasp_flow_from_args
 from pi05_recorder_gate import require_recorder_idle
 from run_pi05_real_once import write
-from pi05_timed_guard import DEFAULT,load_guard,persist,publish_request_if_fresh
+from pi05_timed_guard import DEFAULT,load_guard,persist,publish_request_if_fresh,project
 
 ROOT=Path(__file__).resolve().parents[2]
+
+def load_observation(path,expected_sha256):
+    """摘要校验和解包复用同一份字节，避免三路 RGB 观测重复读盘。"""
+    content=Path(path).read_bytes()
+    if hashlib.sha256(content).hexdigest()!=expected_sha256:
+        raise ValueError('真机观测文件摘要不匹配')
+    with np.load(io.BytesIO(content),allow_pickle=False) as data:
+        return {'state':data['state'],'images':{r:data[r] for r in ('top_rgb','left_wrist_rgb','right_wrist_rgb')},
+                'prompt':str(data['prompt'].item())}
+
+
+def observation_is_fresh(captured,*,now_ns,now_monotonic_ns):
+    oldest=captured.get('oldest_source_monotonic_ns')
+    age=(now_monotonic_ns-oldest if oldest is not None else now_ns-captured['oldest_source_timestamp_ns'])
+    return 0<=age<=180_000_000
+
+
+def infer_live_without_motion(out,policy,profile,stream,capture,guard,duration):
+    """使用连续入口同一观测和时效规则，只写预测与静态边界投影，不创建CAN控制器。"""
+    rows=[];last_sequence=-1;deadline=time.monotonic()+duration
+    dim=runtime_control_spec(profile)['state_action_dim']
+    while time.monotonic()<deadline:
+        if capture.poll() is not None:raise RuntimeError('只读观测流提前退出')
+        latest_path=stream/'latest.json'
+        if not latest_path.exists():time.sleep(.002);continue
+        latest=json.loads(latest_path.read_text())
+        if latest['sequence']<=last_sequence:time.sleep(.002);continue
+        last_sequence=latest['sequence'];directory=Path(latest['directory']).resolve()
+        if not directory.is_relative_to(stream):raise ValueError('观测路径超出本次采集目录')
+        captured=json.loads((directory/'capture.json').read_text())
+        if not observation_is_fresh(captured,now_ns=time.time_ns(),now_monotonic_ns=time.monotonic_ns()):continue
+        observation=load_observation(directory/'observation.npz',latest['observation_sha256'])
+        if not observation_is_fresh(captured,now_ns=time.time_ns(),now_monotonic_ns=time.monotonic_ns()):continue
+        began=time.perf_counter();started_ns=time.time_ns();prediction=policy.infer(observation)
+        raw=np.asarray(prediction['actions'],dtype=np.float32).copy()
+        if raw.shape!=(16,dim) or not np.isfinite(raw).all():raise ValueError('只读推理输出形状或数值无效')
+        finished_ns=time.time_ns();finished_mono=time.monotonic_ns();elapsed=(time.perf_counter()-began)*1000
+        violations=[]
+        try:validate(raw,observation['state'])
+        except ActionValidationError as error:violations=error.details
+        effective,state,corrections=project(raw,observation['state'],np.tile(LOWER,2),np.tile(UPPER,2),
+            guard['projection_margin_deg'],gripper_margin_mm=guard.get('gripper_projection_margin_mm'))
+        path=out/'chunks'/f'readonly_{len(rows):04d}.npz'
+        with path.open('xb') as handle:np.savez(handle,raw_actions=raw,actions=effective,observed_state=state)
+        pending=PendingChunk(prediction={'actions':raw},observation=observation,
+            observation_path=str(directory/'observation.npz'),captured=captured,frame_sequence=latest['sequence'],
+            inference_started_ns=started_ns,inference_finished_ns=finished_ns,inference_ms=elapsed,
+            inference_finished_monotonic_ns=finished_mono)
+        now_ns=time.time_ns();now_mono=time.monotonic_ns()
+        source_age=((now_mono-captured['oldest_source_monotonic_ns']) if 'oldest_source_monotonic_ns' in captured
+                    else (now_ns-captured['oldest_source_timestamp_ns']))/1e6
+        rows.append({'sequence':latest['sequence'],'inference_ms':elapsed,'source_age_ms':source_age,
+                     'fresh_for_original_handoff':fresh_for_handoff(pending,now_ns,now_monotonic_ns=now_mono),
+                     'raw_violation_count':len(violations),'projection_count':len(corrections),
+                     'max_joint_projection_deg':max((r['correction_deg'] for r in corrections if 'correction_deg' in r),default=0.),
+                     'projected_action_validation_passed':True,'actions_path':str(path)})
+    fresh=sum(row['fresh_for_original_handoff'] for row in rows)
+    result={'passed':bool(rows) and fresh>0,'status':'continuous_live_inference_without_motion_completed',
+            'checkpoint':profile['checkpoint'],'checkpoint_index':profile['checkpoint_index'],
+            'real_observation_inference_calls':len(rows),'fresh_chunks':fresh,'stale_chunks':len(rows)-fresh,
+            'all_projected_actions_passed':bool(rows),'driver_limits_source':'static_contract_only_no_hardware_query',
+            'samples':rows,'robot_commands':0,'motion_request_submitted':False,
+            '说明':'复用连续观测、推理、时效检查和原动作投影；未创建CAN控制器。实际执行时控制器还会重新读取驱动限位。'}
+    write(out/'result.json',result)
+    return result
+
 
 def read_grasp_progress(path,now_monotonic_ns=None):
     try:
         progress=json.loads(path.read_text())
         now=time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns
         age=(now-progress['updated_monotonic_ns'])/1e6
-        keys=('phase','message','idle_arm_side','idle_arm_held','command_can_mm','feedback_can_mm','feedback_effort_nm',
+        keys=('phase','message','idle_arm_side','idle_arm_held','return_hold_phase','return_hold_side',
+              'closing_takeover_ready','closing_start_command_mm','closing_min_command_mm',
+              'command_can_mm','feedback_can_mm','feedback_effort_nm',
               'model_target_effort_nm','model_effort_overshoot_ignored','effective_effort_limit_nm',
               'flow_target_effort_nm','acquire_elapsed_seconds','acquire_remaining_seconds',
               'remaining_closure_mm','minimum_closure_seconds','closure_endpoint_reached',
@@ -62,6 +130,7 @@ def main():
     parser.add_argument('--duration-seconds',type=float,default=10)
     parser.add_argument('--guard-profile',type=Path,default=DEFAULT)
     parser.add_argument('--camera-source-profile',type=Path)
+    parser.add_argument('--inference-only',action='store_true',help='连续读取真机观测并验证预测、时效和静态投影，不创建CAN执行器')
     add_gripper_arguments(parser)
     add_grasp_flow_arguments(parser)
     args=parser.parse_args()
@@ -125,14 +194,13 @@ def main():
         began=time.perf_counter();policy,profile=load_policy(args.profile,progress=event);load_seconds=time.perf_counter()-began
         spec=runtime_control_spec(profile,None if getattr(args,'inference_only',False) or getattr(args,'warmup_only',False) else gripper_control)
         dim=spec['state_action_dim']
-        import jax
         event('warming_up',load_seconds=load_seconds,checkpoint_index=profile['checkpoint_index'],checkpoint=profile['checkpoint'])
         warm={'state':np.zeros(dim,np.float32),'images':{r:np.zeros((480,640,3),np.uint8)
             for r in ('top_rgb','left_wrist_rgb','right_wrist_rgb')},'prompt':PROMPT}
         began=time.perf_counter();prediction=policy.infer(warm);warm_seconds=time.perf_counter()-began
         if np.asarray(prediction['actions']).shape!=(16,dim) or not np.isfinite(prediction['actions']).all():
             raise ValueError('预热输出无效')
-        del prediction;policy._rng=jax.random.key(20261127)
+        del prediction;reset_policy_rng(policy,20261127)
         event('starting_live_stream',warmup_seconds=warm_seconds,stream_seconds=stream_seconds)
         stream=out/'live'
         command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --camera-source-profile '+shlex.quote(camera_profile['_path'])+' --control-mode '+shlex.quote(profile.get('control_mode','position'))+' --output-dir '+shlex.quote(str(stream))+' --stream-seconds '+f'{stream_seconds:g}'+' --stream-period-ms 100'
@@ -143,6 +211,12 @@ def main():
         capture=subprocess.Popen(['bash','-c',command],cwd=ROOT,env=cap_env,stdin=subprocess.DEVNULL,
             stdout=cap_log,stderr=subprocess.STDOUT)
         wait_for_live_stream(capture,stream,out/'capture.log')
+        if args.inference_only:
+            result=infer_live_without_motion(out,policy,profile,stream,capture,guard,args.duration_seconds)
+            event('completed_without_motion',result=str(out/'result.json'),
+                  real_observation_inference_calls=result['real_observation_inference_calls'],
+                  fresh_chunks=result['fresh_chunks'],robot_commands=0)
+            return 0 if result['passed'] else 1
         ctrl_env=dict(env);ctrl_env['PYTHONPATH']=str(ROOT/'src/piper')+':'+str(ROOT/'tools/vla_contract')
         ctrl_log=(out/'controller.log').open('x');logs.append(ctrl_log)
         controller=subprocess.Popen(['/usr/bin/python3',str(ROOT/'tools/vla_contract/execute_pi05_timed.py'),
@@ -184,22 +258,18 @@ def main():
                     barrier=json.loads(flow_state.read_text()).get('resume_after_monotonic_ns')
                     if barrier is not None and captured.get('oldest_source_monotonic_ns',-1)<=barrier:
                         time.sleep(.002);continue
-                oldest_monotonic=captured.get('oldest_source_monotonic_ns')
-                if oldest_monotonic is not None:
-                    source_age_ns=time.monotonic_ns()-oldest_monotonic
-                else:
-                    source_age_ns=time.time_ns()-captured['oldest_source_timestamp_ns']
-                if not 0<=source_age_ns<=180_000_000:
+                if not observation_is_fresh(captured,now_ns=time.time_ns(),now_monotonic_ns=time.monotonic_ns()):
                     if stale_since is None:stale_since=time.monotonic()
                     elif time.monotonic()-stale_since>2.:raise RuntimeError('等待新鲜真机观测超时')
                     time.sleep(.002);continue
-                stale_since=None
-                if hashlib.sha256(observation_path.read_bytes()).hexdigest()!=latest['observation_sha256']:
-                    raise ValueError('真机观测文件摘要不匹配')
                 last_capture=latest['sequence']
-                with np.load(observation_path,allow_pickle=False) as data:
-                    obs={'state':data['state'],'images':{r:data[r] for r in ('top_rgb','left_wrist_rgb','right_wrist_rgb')},
-                        'prompt':str(data['prompt'].item())}
+                obs=load_observation(observation_path,latest['observation_sha256'])
+                # 文件读取或解包期间也可能失去时效，过期观测不再占用一次 GPU 推理。
+                if not observation_is_fresh(captured,now_ns=time.time_ns(),now_monotonic_ns=time.monotonic_ns()):
+                    if stale_since is None:stale_since=time.monotonic()
+                    elif time.monotonic()-stale_since>2.:raise RuntimeError('等待新鲜真机观测超时')
+                    continue
+                stale_since=None
                 if not first_pose_checked:
                     initial=json.loads((ROOT/'config/pi05_real_initial_pose_17999.json').read_text())
                     if np.max(abs(obs['state'][JOINTS]-np.asarray(initial['state'])[JOINTS]))>np.deg2rad(1):
@@ -212,13 +282,13 @@ def main():
             nonlocal calls
             began=time.perf_counter();inference_started_ns=time.time_ns()
             prediction=policy.infer(record['observation'])
-            inference_finished_ns=time.time_ns();inference_finished_monotonic_ns=time.monotonic_ns()
-            inference_ms=(time.perf_counter()-began)*1000
             actions=np.asarray(prediction['actions'],dtype=np.float32)
             if actions.shape!=(16,dim) or not np.isfinite(actions).all():raise ValueError(f'真机推理输出必须为有限的 16×{dim}')
             calls+=1
             # 立即拷到主机内存，避免交接线程读取时与下一次推理共享设备缓冲。
             prediction=dict(prediction,actions=actions.copy())
+            inference_finished_ns=time.time_ns();inference_finished_monotonic_ns=time.monotonic_ns()
+            inference_ms=(time.perf_counter()-began)*1000
             return PendingChunk(prediction=prediction,observation=record['observation'],
                 observation_path=record['observation_path'],captured=record['captured'],
                 frame_sequence=record['frame_sequence'],inference_started_ns=inference_started_ns,
@@ -277,6 +347,7 @@ def main():
         pipeline=AsyncChunkPipeline(next_observation=next_observation,infer=infer,publish=publish,
             wait_accepted=wait_accepted,should_stop=should_stop)
         event('live_inference_loop',duration_seconds=args.duration_seconds,async_inference=True,
+              joint_interpolation=guard.get('joint_interpolation','linear'),
               chunk_transition_seconds=guard.get('chunk_transition_seconds',0.))
         pipeline.start()
         try:handed_off=pipeline.handoff()
@@ -292,6 +363,7 @@ def main():
             'real_observation_inference_calls':calls,'submitted_chunks':submitted,'handed_off_chunks':handed_off,
             'dropped_stale_chunks':pipeline.dropped_stale_chunks,'controller':control,
             'rejected_stale_chunks':pipeline.rejected_stale_chunks,
+            'async_pipeline':pipeline.statistics(),
             'output':str(out),'initial_pose_config':str(ROOT/'config/pi05_real_initial_pose_17999.json')}
         write(out/'result.json',result);event('completed' if result['passed'] else 'stopped',result=str(out/'result.json'),
             motion_cycles=control['motion_cycles'],actual_motion=control.get('actual_motion'),error=control.get('error'))
@@ -313,6 +385,7 @@ def main():
             'async_inference':True,'real_observation_inference_calls':calls,'submitted_chunks':submitted,
             'dropped_stale_chunks':None if pipeline is None else pipeline.dropped_stale_chunks,'controller':control}
         result['rejected_stale_chunks']=None if pipeline is None else pipeline.rejected_stale_chunks
+        result['async_pipeline']=None if pipeline is None else pipeline.statistics()
         write(out/'result.json',result);event('stopped',error_type=type(error).__name__,error=message,result=str(out/'result.json'))
         return 1
     finally:

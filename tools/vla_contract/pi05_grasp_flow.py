@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from pi05_chunk_guard import RAW_CLOSED, gripper_command_counts
+from pi05_motion_handoff import load_return_wait_config
 from pi05_pregrasp_motion import (PregraspMotionGuard,checked_evidence,validate_parameters,
                                   flange_transform,MODEL)
 
@@ -47,6 +48,7 @@ def validate_settings(settings, calibration):
     side = settings.get('side')
     if side not in ('left', 'right') or side not in calibration['sides']:
         raise ValueError('抓取侧缺少实测接触配置')
+    load_return_wait_config(settings)
     v = calibration['sides'][side]
     limits = {'stable_seconds': (v['contact_settle_seconds'], 5.),
               'stable_opening_span_mm': (.001, .5), 'acquire_timeout_seconds': (.5, 30.),
@@ -114,6 +116,7 @@ class GraspFlow:
     def __init__(self, settings, calibration, *, path=None, sha=None):
         self.side, self.v = validate_settings(settings, calibration)
         self.settings = dict(settings)
+        self.return_wait_config = load_return_wait_config(settings)
         self.closing_intent=settings.get('acquire_gate','opening_window')=='closing_intent'
         self.parallel=settings.get('acquire_motion_mode','hold')=='parallel_guarded'
         self.motion_guard=PregraspMotionGuard(settings['parallel_motion'],self.side) if self.parallel else None
@@ -129,6 +132,8 @@ class GraspFlow:
         self.phase = 'await_closing' if self.closing_intent else 'await_open'
         self.model_peak_mm=None
         self.closing_since=None
+        self.closing_start_command_mm=None
+        self.closing_takeover_ready=None
         self.latched_model_effort_nm=None
         self.hold_pose = None
         self.target_nm = None
@@ -200,9 +205,12 @@ class GraspFlow:
                 'acquire_gate':self.settings.get('acquire_gate','opening_window'),
                 'acquire_motion_mode':self.settings.get('acquire_motion_mode','hold'),
                 'hold_inactive_arm_until_released':self.settings.get('hold_inactive_arm_until_released',False),
+                'post_release_return_hold':None if self.return_wait_config is None else {
+                    'side':self.side,'region_sha256':self.return_wait_config['region_sha256']},
                 'precontact_speed_source':'model_with_bounded_creep_and_global_limits' if self.parallel else None,
                 'contact_speed_mm_s':self.v['speed_mm_s'],
                 'absolute_opening_gate_applied':not self.closing_intent,
+                'closing_intent_requires_feasible_command':self.closing_intent,
                 'retain_latched_effort_on_model_overshoot':self.retain_latched_effort,
                 'release_confirm_seconds':self.settings['release_confirm_seconds'],
                 'release_commit_seconds':self.settings.get('release_commit_seconds',0.),
@@ -279,10 +287,19 @@ class GraspFlow:
         measured = v['closing_sign']*(torque-v['baseline_effort_nm'])
         lo, hi = v['min_command_mm'], v['max_command_mm']
         if self.phase=='await_closing':
-            self.model_peak_mm=goal if self.model_peak_mm is None else max(self.model_peak_mm,goal)
+            self.closing_start_command_mm=previous_can_mm
+            self.closing_takeover_ready=previous_can_mm>=lo-.001
+            # 起始全闭处的小幅预测波动不能累积为抓取意图；此时接管会要求向外跳到标定终点。
+            # 只检查上一条已下发指令的可接管性，不要求实测开口进入接触窗口。
+            if self.closing_takeover_ready:
+                self.model_peak_mm=goal if self.model_peak_mm is None else max(self.model_peak_mm,goal)
+            else:
+                self.model_peak_mm=None
+                self.closing_since=None
             required=(v['contact_delta_nm'] if self.parallel else
                       max(v['contact_delta_nm'],v['max_effort_delta_nm']-v['deadband_nm']))
-            intent=(self.model_peak_mm-goal>=cfg['closing_intent_travel_mm'] and wanted>=required)
+            intent=(self.closing_takeover_ready
+                    and self.model_peak_mm-goal>=cfg['closing_intent_travel_mm'] and wanted>=required)
             if intent:
                 if self.closing_since is None:self.closing_since=now
                 if now-self.closing_since>=cfg['closing_intent_confirm_seconds']-1e-9:
@@ -299,7 +316,8 @@ class GraspFlow:
             else:self.closing_since=None
         if self.phase=='preclosing':
             if previous_can_mm<lo-.001:
-                raise GraspFlowRefused('并行闭合起点已超过核验的最大闭合量')
+                raise GraspFlowRefused('并行闭合起点已超过核验的最大闭合量；'
+                                      f'上一条指令 {previous_can_mm:.3f} mm，闭合终点 {lo:.3f} mm')
             if measured>v['max_effort_delta_nm']+v['deadband_nm']:
                 raise GraspFlowRefused('实际闭合负载超过已测范围')
             if (wanted>v['max_effort_delta_nm']+v['deadband_nm']+1e-9
@@ -503,6 +521,9 @@ class GraspFlow:
                   'releasing':'释放已确认：夹爪保持开爪目标，其他关节跟随模型',
                   'released':'已交回模型开爪控制'}
         message=messages[self.phase]
+        if self.phase=='await_closing' and self.closing_takeover_ready is False:
+            message=(f'等待模型张开至可接管范围：上一条指令 {self.closing_start_command_mm:.3f} mm，'
+                     f'闭合终点 {self.v["min_command_mm"]:.3f} mm')
         if self.parallel and self.phase in ('acquiring','await_fresh'):
             message=('并行预紧：模型动作继续更新，未夹稳时约束抬升' if self.phase=='acquiring'
                      else '已夹稳：模型动作继续更新，等待稳定后新观测放行抬升')
@@ -525,6 +546,9 @@ class GraspFlow:
                 'preclose_hold_target_nm':self.preclose_model_effort,
                 'preclose_elapsed_seconds':(None if self.preclose_started is None else max(0.,self.last_now-self.preclose_started)),
                 'absolute_opening_gate_applied':not self.closing_intent,
+                'closing_takeover_ready':self.closing_takeover_ready,
+                'closing_start_command_mm':self.closing_start_command_mm,
+                'closing_min_command_mm':self.v['min_command_mm'],
                 'model_peak_can_mm':self.model_peak_mm,
                 'latched_model_effort_nm':self.latched_model_effort_nm,
                 'retain_latched_effort_on_model_overshoot':self.retain_latched_effort,

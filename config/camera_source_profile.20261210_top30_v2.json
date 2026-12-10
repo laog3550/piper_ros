@@ -1,0 +1,90 @@
+{
+  "schema_version": "piper_fixed_camera_source/1",
+  "version_id": "piper_fixed_camera_source_20261210_top30_v2",
+  "status": "accepted_for_raw_rgb_joint_camera_source",
+  "scope": "原始 RGB＋关节位置训练的设备身份、角色安装与内参来源；不授予整条 Episode 或几何用途资格",
+  "calibration_version": "camera_info_snapshot_20261210_top30_v2",
+  "installation_epoch_id": "piper_camera_installation_20261110_operator_confirmed_v1",
+  "installation_policy": "沿用已确认装置；正常重启无需重新登记；更换设备、重新安装或在线参数与固定值不符时拒绝采集并提示复核。图像检查不测量紧固或几何精度。",
+  "camera_map": {
+    "path": "config/camera_map.json",
+    "sha256": "4f6e19311ce7ce1a25259e94e1745fa30e82da6a8155d86def9cd7b56dad3ca7"
+  },
+  "intrinsics": {
+    "path": "config/collection_camera_info_snapshot.20261210_top30_v2.json",
+    "sha256": "3056b027b2b5c24a4a6907c27357223234242ebd21cf43adb571b857826a7dcd"
+  },
+  "intrinsic_absolute_tolerance": 1e-06,
+  "rgb_spec": {
+    "width": 640,
+    "height": 480,
+    "encoding": "rgb8",
+    "fps_by_role": {
+      "left_wrist": 15,
+      "right_wrist": 15,
+      "top": 30
+    }
+  },
+  "geometry_verified": false,
+  "evidence": {
+    "manifest": {
+      "path": "/home/mips/pi05_datas/validation/top30_restart_20261210_1505/final_evidence/manifest.json",
+      "sha256": "8506dd71eaca08143e1686d8819867fb25f4b0d48d925b5a5dda5a85feefd1f9"
+    },
+    "mount_review": {
+      "path": "/home/mips/pi05_datas/validation/top30_restart_20261210_1505/final_mount_review.json",
+      "sha256": "502e54ef5baec8622f6f82c223a30624b2393c7e2b16956b5eaf0eb1f1fe7229"
+    },
+    "acceptance": {
+      "path": "/home/mips/pi05_datas/validation/top30_restart_20261210_1505/final_acceptance.json",
+      "sha256": "50f23faa018c08c0e6c28542c6aabe01aa6e2c9c35f85e4d15633c8f8ac589be"
+    }
+  },
+  "cameras": {
+    "left_wrist": {
+      "node": "/camera_wrist_left/camera_wrist_left",
+      "rgb_topic": "/camera_wrist_left/color/image_raw",
+      "info_topic": "/camera_wrist_left/color/camera_info",
+      "frame_id": "camera_wrist_left_color_optical_frame",
+      "device_service": "/camera_wrist_left/get_device_info",
+      "device_service_type": "orbbec_camera_msgs/srv/GetDeviceInfo",
+      "model": "Orbbec Gemini 305",
+      "serial": "CV27561000MR",
+      "usb_serial": "CV27561000MR",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    },
+    "right_wrist": {
+      "node": "/camera_wrist_right/camera_wrist_right",
+      "rgb_topic": "/camera_wrist_right/color/image_raw",
+      "info_topic": "/camera_wrist_right/color/camera_info",
+      "frame_id": "camera_wrist_right_color_optical_frame",
+      "device_service": "/camera_wrist_right/get_device_info",
+      "device_service_type": "orbbec_camera_msgs/srv/GetDeviceInfo",
+      "model": "Orbbec Gemini 305",
+      "serial": "CV275610002H",
+      "usb_serial": "CV275610002H",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    },
+    "top": {
+      "node": "/camera_top/D455",
+      "rgb_topic": "/camera_top/D455/color/image_raw",
+      "info_topic": "/camera_top/D455/color/camera_info",
+      "frame_id": "D455_color_optical_frame",
+      "device_service": "/camera_top/D455/device_info",
+      "device_service_type": "realsense2_camera_msgs/srv/DeviceInfo",
+      "model": "Intel RealSense D455",
+      "serial": "338122301303",
+      "usb_serial": "250343060799",
+      "mount_status": "reviewed_consistent_with_confirmed_installation"
+    }
+  },
+  "review_identity": {
+    "path": "/home/mips/pi05_datas/validation/top30_restart_20261210_1505/final_identity.json",
+    "sha256": "da6456186a6e348d6895851dd13f47afe7a90499e07d5d12d70906c3797be8f8"
+  },
+  "supersedes": {
+    "path": "config/camera_source_profile.20261209_top30_v1.json",
+    "sha256": "8fc3971e97ad4292789dc3952ee5afb969dd14426f98ac315de41fcd5701e3c5"
+  },
+  "version_note": "2026-12-10 电脑重启后顶部 D455 当前进程的 K/P 焦距再次变化；三机设备身份、USB 序列号、发布者、8 秒 CameraInfo 稳定性及 RGB 画面角色已复核。操作者确认安装未移动。沿用 1e-6 容差，仅用于原始 RGB＋关节位置采集来源，不证明几何精度或整条 Episode 训练资格。"
+}

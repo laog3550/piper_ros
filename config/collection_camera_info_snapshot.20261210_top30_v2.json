@@ -1,0 +1,204 @@
+{
+  "schema_version": 1,
+  "version_id": "camera_info_snapshot_20261210_top30_v2",
+  "status": "raw_collection_intrinsics_only",
+  "purpose": "2026-12-10 重启后在 640x480@30 RGB 独立流下采得的实际 CameraInfo 来源快照；仅供原始 RGB 采集，不证明几何精度或 Episode 训练资格。",
+  "camera_map_source": "config/camera_map.json",
+  "captured_at_unix_ns": 1796886578568271484,
+  "cameras": {
+    "left_wrist": {
+      "topic": "/camera_wrist_left/color/camera_info",
+      "serial": "CV27561000MR",
+      "header_stamp_ns": 1796886578566518000,
+      "frame_id": "camera_wrist_left_color_optical_frame",
+      "width": 640,
+      "height": 480,
+      "distortion_model": "plumb_bob",
+      "d": [
+        -1.2672860622406006,
+        0.8456447720527649,
+        -0.00018396777159068733,
+        -7.354895205935463e-05,
+        -0.19701412320137024,
+        -1.2507156133651733,
+        0.8229307532310486,
+        -0.18820805847644806
+      ],
+      "k": [
+        370.69873046875,
+        0.0,
+        319.6726989746094,
+        0.0,
+        370.5902404785156,
+        238.65777587890625,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "r": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "p": [
+        370.69873046875,
+        0.0,
+        319.6726989746094,
+        0.0,
+        0.0,
+        370.5902404785156,
+        238.65777587890625,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "binning_x": 0,
+      "binning_y": 0,
+      "roi": {
+        "x_offset": 0,
+        "y_offset": 0,
+        "width": 0,
+        "height": 0,
+        "do_rectify": false
+      }
+    },
+    "right_wrist": {
+      "topic": "/camera_wrist_right/color/camera_info",
+      "serial": "CV275610002H",
+      "header_stamp_ns": 1796886578531801000,
+      "frame_id": "camera_wrist_right_color_optical_frame",
+      "width": 640,
+      "height": 480,
+      "distortion_model": "plumb_bob",
+      "d": [
+        -1.3093353509902954,
+        0.9402931332588196,
+        1.6651645637466572e-05,
+        0.00019437696028035134,
+        -0.24455887079238892,
+        -1.2930426597595215,
+        0.9182922840118408,
+        -0.23610684275627136
+      ],
+      "k": [
+        370.6130676269531,
+        0.0,
+        317.78387451171875,
+        0.0,
+        370.4552001953125,
+        239.0191650390625,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "r": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "p": [
+        370.6130676269531,
+        0.0,
+        317.78387451171875,
+        0.0,
+        0.0,
+        370.4552001953125,
+        239.0191650390625,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "binning_x": 0,
+      "binning_y": 0,
+      "roi": {
+        "x_offset": 0,
+        "y_offset": 0,
+        "width": 0,
+        "height": 0,
+        "do_rectify": false
+      }
+    },
+    "top": {
+      "topic": "/camera_top/D455/color/camera_info",
+      "serial": "338122301303",
+      "header_stamp_ns": 1796886578568271484,
+      "frame_id": "D455_color_optical_frame",
+      "width": 640,
+      "height": 480,
+      "distortion_model": "plumb_bob",
+      "d": [
+        -0.05444161593914032,
+        0.06275110691785812,
+        -0.00037424781476147473,
+        0.0009041884914040565,
+        -0.019876660779118538
+      ],
+      "k": [
+        387.344970703125,
+        0.0,
+        323.251708984375,
+        0.0,
+        386.7823181152344,
+        244.88717651367188,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "r": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "p": [
+        387.344970703125,
+        0.0,
+        323.251708984375,
+        0.0,
+        0.0,
+        386.7823181152344,
+        244.88717651367188,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "binning_x": 0,
+      "binning_y": 0,
+      "roi": {
+        "x_offset": 0,
+        "y_offset": 0,
+        "width": 0,
+        "height": 0,
+        "do_rectify": false
+      }
+    }
+  },
+  "source_evidence": {
+    "capture_path": "/home/mips/pi05_datas/validation/top30_restart_20261210_1505/camera_evidence/capture.json",
+    "capture_sha256": "a2ce41f1abbf691e7d8aa82c30ec6250585a0f5e5c019b964cb45ec25370ffb2",
+    "capture_version": "camera_fixed_profile_20261210_top30_v2"
+  }
+}

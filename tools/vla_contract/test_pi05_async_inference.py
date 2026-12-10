@@ -1,8 +1,9 @@
 """验证异步推理覆盖旧结果、过期丢弃、按序交接和错误传播。"""
 import time
+import threading
 import unittest
 from dataclasses import replace
-from pi05_async_inference import AsyncChunkPipeline,PendingChunk,StaleHandoff,fresh_for_handoff,wait_for_acceptance
+from pi05_async_inference import AsyncChunkPipeline,PendingChunk,PendingSlot,StaleHandoff,fresh_for_handoff,wait_for_acceptance
 
 
 class AcceptanceClock:
@@ -73,6 +74,23 @@ def pending(value,*,finished_ns=None,oldest_ns=None):
 
 
 class AsyncPipelineTests(unittest.TestCase):
+    def test_overwritten_pending_results_are_counted_without_becoming_a_queue(self):
+        slot=PendingSlot();finished=threading.Event();values=iter(range(3))
+        def observe(stop):
+            value=next(values,None)
+            if value is None:
+                finished.set();stop.wait(1.)
+            return value
+        pipeline=AsyncChunkPipeline(next_observation=observe,infer=pending,publish=lambda *_:None,
+            wait_accepted=lambda _:True,should_stop=lambda:True,slot=slot)
+        pipeline.start()
+        try:self.assertTrue(finished.wait(1.))
+        finally:pipeline.stop()
+        self.assertEqual(pipeline.statistics(),{'inference_calls':3,'overwritten_pending_chunks':2,
+            'dropped_stale_chunks':0,'rejected_stale_chunks':0})
+        self.assertEqual(slot.take().frame_sequence,2)
+        self.assertIsNone(slot.take())
+
     def test_drop_during_file_write_reuses_unpublished_sequence(self):
         published=[];waited=[]
         class Slot:
