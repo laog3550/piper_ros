@@ -1,7 +1,68 @@
 """夹爪位置与力矩的只读统计；所有分组仅供诊断，不参与动作门禁。"""
 import math
-from collections import Counter
+from collections import Counter, deque
 import numpy as np
+
+
+def right_box_opening(trajectory):
+    """只读检查首次抓盒开爪。按反馈源时间计窗，比较上一周期已发指令。"""
+    gap_mm, span_mm, window_ns = 20., .5, 300_000_000
+    report = {
+        '说明': '仅诊断右爪首次张开时的大偏差停滞，不判定机械故障，不调整驱动。',
+        'min_gap_mm': gap_mm, 'max_span_mm': span_mm, 'window_s': window_ns / 1e9,
+        'samples': 0, 'first_stall': None, 'first_50mm_command': None,
+        'first_50mm_feedback_s': None,
+    }
+    previous = last_source = None
+    window = deque()
+    for row in trajectory:
+        flow = row.get('grasp_flow') or {}
+        if (flow.get('arm_sequence') or {}).get('phase') != 'right_lift':
+            if report['samples']:
+                break
+            continue
+        grip = flow.get('transport_grip') or {}
+        if grip.get('phase') not in (None, 'await_open', 'await_contact'):
+            break
+        commands, feedbacks = row.get('gripper_command') or [], row.get('gripper_feedback') or []
+        if len(commands) < 2 or len(feedbacks) < 2:
+            window.clear()
+            previous = last_source = None
+            continue
+        command, feedback = commands[1], feedbacks[1]
+        source = feedback.get('source_monotonic_ns')
+        if not isinstance(source, int) or feedback.get('status') != 0x40 or command.get('feedback_control_frozen'):
+            previous = last_source = None
+            window.clear()
+            continue
+        now = row['motion_elapsed_s']
+        opening = feedback['position_m'] * 1000
+        target = command['position_m'] * 1000
+        if last_source is not None and not 0 < source - last_source <= 100_000_000:
+            window.clear()
+            previous = None
+        last_source = source
+        report['samples'] += 1
+        if target >= 50 and report['first_50mm_command'] is None:
+            report['first_50mm_command'] = dict(time_s=now, command_mm=target,
+                feedback_mm=opening, drive_nm=command['effort_nm'])
+        if opening >= 50:
+            report['first_50mm_feedback_s'] = now
+            break
+        if previous is None or min(previous, target) - opening < gap_mm:
+            window.clear()
+        elif report['first_stall'] is None:
+            window.append((source, now, opening))
+            while len(window) > 1 and source - window[1][0] >= window_ns:
+                window.popleft()
+            if source - window[0][0] >= window_ns:
+                positions = [sample[2] for sample in window]
+                if max(positions) - min(positions) <= span_mm + 1e-9:
+                    report['first_stall'] = dict(start_s=window[0][1], detected_s=now,
+                        previous_command_mm=previous, feedback_mm=opening,
+                        drive_nm=command['effort_nm'], feedback_nm=feedback['effort_nm'])
+        previous = target
+    return report if report['samples'] else None
 
 
 def summarize_coordination(trajectory, metadata):
@@ -56,4 +117,7 @@ def summarize_coordination(trajectory, metadata):
                 'position_correction_range_mm':[float(corrections.min()),float(corrections.max())],
                 'calibrated_target_saturated_cycles':sum(bool(r.get('assist_target_saturated')) for r in contact),
                 '说明':'holding只表示标定范围内的力矩与开口代理条件稳定，不证明抓住物体。'}
+    opening = right_box_opening(trajectory)
+    if opening is not None:
+        report['right_box_opening'] = opening
     return report

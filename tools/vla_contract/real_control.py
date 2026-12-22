@@ -12,6 +12,7 @@ ACTIVE=ROOT/'.offline/real17999/active_run.json'
 MARKERS=('tools/vla_contract/execute_pi05_chunk.py','tools/vla_contract/run_pi05_real_once.py',
          'tools/vla_contract/execute_pi05_timed.py','tools/vla_contract/run_pi05_real_timed.py',
          'tools/vla_contract/pi05_return.py','tools/vla_contract/calibrate_pi05_gripper.py',
+         'tools/vla_contract/recover_pi05_joint5_limit.py',
          'tools/vla_contract/calibrate_pi05_contact.py',
          'tools/vla_contract/real_control.py')
 

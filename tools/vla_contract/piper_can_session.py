@@ -4,7 +4,8 @@ import json
 import time
 import can
 from pi05_recorder_gate import RecorderStatusError,require_recorder_idle
-from piper.piper_feedback import JOINT_COMMAND_LIMITS_DEG,decode,decode_joint_angles,decode_joint_limit
+from piper.piper_feedback import (HIGH_SPEED_CAN_IDS,JOINT_COMMAND_LIMITS_DEG,decode,
+                                  decode_joint_angles,decode_joint_limit)
 from piper.piper_two_can_align import encode_joint_targets
 from pi05_can_journal import CanFrameJournal
 from pi05_can_diagnostics import CanReceiveDiagnostics
@@ -23,11 +24,18 @@ def recorder_idle():
 class Session:
     async_can_log = False
     fast_can_receive = False
+    # 0x251~0x256 是每关节 200 Hz 的高速驱动信息帧；控制与安全守卫不使用。
+    # 定时控制开启后仍会从 socket 读出这些帧，但跳过解码、诊断字典和逐帧日志，
+    # 把接收预算留给角度、末端位姿、驱动状态和夹爪反馈。
+    skip_high_speed = False
     MOTION_CTRL_2_PAYLOAD = bytes.fromhex('01 01 64 ad 00 00 00 00')
-    # 当前姿态允许越过指令限位的余量，默认 0 即严格拒绝。只有回位初始化会放宽：
+    # 当前反馈允许越过指令限位的余量，默认 0 即严格拒绝。回位初始化允许小幅恢复：
     # 失能或故障后整臂会落到机械限位上，落点可能比驱动 flash 的限位低零点几度，
-    # 此时严格检查会让回位工具永远无法启动。执行脚本沿用默认值。
+    # 此时严格检查会让回位工具永远无法启动。限时执行另按门禁配置设置反馈容差；
+    # 该容差不扩大下发目标的指令限位。
     limit_tolerance_deg = 0.0
+    # 可按关节覆盖实测越限容差；未列出的关节沿用 limit_tolerance_deg。
+    joint_limit_tolerances_deg = None
 
     def __init__(self, port, directory, delta=0.3, duration=4.0):
         self.bus = can.Bus(interface='socketcan', channel=port,
@@ -45,6 +53,7 @@ class Session:
         self.limits = {}
         self.rows = []
         self.errors = 0
+        self.high_speed_skipped = 0
         self.base = None
         self.delta = delta
         self.duration = duration
@@ -85,6 +94,7 @@ class Session:
 
     def diagnostics(self):
         return {**self.receive_diagnostics.snapshot(), 'max_send_call_ms': self.max_send_call_ms,
+                'high_speed_skipped': self.high_speed_skipped,
                 'python_can_version':getattr(can,'__version__','unknown'),
                 'receive_backend':('socketcan_recvmsg_nonblocking' if getattr(self,'_nonblocking_reader',None) is not None else 'python_can')}
 
@@ -101,6 +111,11 @@ class Session:
                          'sent_monotonic_ns':round(finished*1e9)})
 
     def process(self, frame):
+        if self.skip_high_speed and frame.arbitration_id in HIGH_SPEED_CAN_IDS:
+            # 仍保留接收计数，预备阶段的核心反馈完整性检查依赖这些计数。
+            self.counts[frame.arbitration_id] += 1
+            self.high_speed_skipped += 1
+            return
         now = time.monotonic()
         wall = time.time()
         event = self.receive_diagnostics.record(frame, now, wall, receive=self._receive_context)
@@ -183,9 +198,11 @@ class Session:
                 low = max(low, self.limits[joint]['min_angle_deg'])
                 high = min(high, self.limits[joint]['max_angle_deg'])
             tolerance = self.limit_tolerance_deg
+            if self.joint_limit_tolerances_deg:
+                tolerance = self.joint_limit_tolerances_deg.get(joint, tolerance)
             if not low-tolerance <= angle <= high+tolerance:
-                extra = f'（恢复容差 {tolerance:.3f}°）' if tolerance else ''
-                raise Refused(f'joint{joint} 当前姿态 {angle:.3f}° '
+                extra = f'（反馈容差 {tolerance:.3f}°）' if tolerance else ''
+                raise Refused(f'{self.port} joint{joint} 当前姿态 {angle:.3f}° '
                               f'超出指令限位 {low:.3f}~{high:.3f}°{extra}')
         if self.base:
             for joint, angle in self.angles.items():

@@ -113,6 +113,9 @@ class DatasetGateTests(unittest.TestCase):
                             ('command_limit_margin_deg',0.6),('feedback_limit_tolerance_deg',-0.1),
                             ('joint_limit_margins_deg',[.2]*5),('joint_limit_margins_deg',[.1]*6),
                             ('joint_limit_margins_deg',[.2,.2,.2,.2,5.01,.2]),
+                            ('joint_feedback_limit_tolerances_deg',[.2]*5),
+                            ('joint_feedback_limit_tolerances_deg',[.1]*6),
+                            ('joint_feedback_limit_tolerances_deg',[.2,.2,.2,.2,3.01,.2]),
                             ('joint_interpolation','spline'),
                             ('gripper_projection_margin_mm',1000),('motion_statistics',{'path':self.guard['motion_statistics']['path'],'sha256':'0'*64})]:
             with self.subTest(field=field),tempfile.TemporaryDirectory(dir=ROOT/'.offline') as directory:
@@ -130,7 +133,8 @@ class DatasetGateTests(unittest.TestCase):
         self.assertEqual(v4['joint_interpolation'],'monotone_cubic')
         self.assertEqual(v4['command_limit_margin_deg'],0.2)
         self.assertEqual(v4['feedback_limit_tolerance_deg'],0.2)
-        self.assertEqual(v4['joint_limit_margins_deg'],[.2,.2,.2,.2,2.5,.2])
+        self.assertEqual(v4['joint_limit_margins_deg'],[.2,.2,.2,.2,5.,.2])
+        self.assertEqual(v4['joint_feedback_limit_tolerances_deg'],[.2,.2,.2,.2,2.5,.2])
         for key in ('gripper_velocity_mm_s','joint_excursion_deg','gripper_excursion_mm',
                     'projection_margin_deg','gripper_projection_margin_mm',
                     'state_deviation_deg','tracking_deviation_deg'):

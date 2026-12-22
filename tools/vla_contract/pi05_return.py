@@ -6,7 +6,10 @@
   --after-estop      先恢复（急停→0x150 02，失能→0x471 02，待机→0x151），再回位
 
 单进程、单线程顺序执行，左右臂依次完成；不创建子进程或线程，不设时限。
-关节验收 1°为硬性条件；夹爪偏差超过 0.3 mm 只告警、不阻断回位。
+关节插值峰值 15°/s，夹爪 5 mm/s；关节验收 1°为硬性条件。
+夹爪偏差超过 0.3 mm 只告警、不阻断回位。
+起点关节越界时把测量值钳到指令限位边界并放宽本次反馈与跟踪容差，
+不阻断回位；下发目标始终落在读回限位内。
 """
 import argparse
 from datetime import datetime
@@ -23,14 +26,15 @@ sys.path.insert(0,str(ROOT/'src/piper'))
 from piper_can_session import Session,Refused
 from piper.piper_can_writer import CanWriterLease
 from piper.piper_feedback import (CORE_FEEDBACK_CAN_IDS,ARM_STATUS_CAN_ID,
-                                  decode,decode_gripper,encode_limit_query)
+                                  JOINT_COMMAND_LIMITS_DEG,decode,decode_gripper,encode_limit_query)
 from piper.piper_two_can_align import EMERGENCY_STOP_RECOVER,encode_motion_ctrl_1
 from pi05_chunk_guard import gripper_command_counts
 
-PEAK_SPEED_DEG_S=5.
+PEAK_SPEED_DEG_S=15.
 GRIPPER_SPEED_MM_S=5.
 MAX_DELTA_DEG=180.
-LIMIT_TOLERANCE_DEG=.5
+# 用户于 2026-12-14 允许回位反馈容差 0.8°；指令仍钳在读回限位内。
+LIMIT_TOLERANCE_DEG=.8
 JOINT_TOLERANCE_DEG=1.
 GRIPPER_TOLERANCE_MM=.3
 # 夹爪回位：0 counts、1.0 N·m 压到闭合止点；set_zero 保持 0x00，不重设零点。
@@ -51,11 +55,13 @@ ENABLE_ATTEMPTS=2
 
 def read_state(bus,seconds=LISTEN_SECONDS):
     """Listen once and report ctrl mode, arm status and motor enable bits."""
-    state={'ctrl':None,'arm_status':None,'err':None,'motors':{},'foreign':False}
+    state={'ctrl':None,'arm_status':None,'err':None,'motors':{},'foreign':False,
+           'frames':0}
     end=time.monotonic()+seconds
     while time.monotonic()<end:
         frame=bus.recv(timeout=min(.02,max(0.,end-time.monotonic())))
         if frame is None:continue
+        state['frames']+=1
         can_id,data=frame.arbitration_id,frame.data
         if 0x150<=can_id<=0x17F or can_id in (0x470,0x471):
             state['foreign']=True
@@ -77,6 +83,9 @@ def _enabled(state):
 
 
 def _state_problem(state):
+    if not state['frames']:
+        return ('CAN 总线无反馈帧（USB-CAN 适配器静默）；先按 '
+                'docs/PI05_CAN_ALTERNATIVE_RECOVERY_20261214.md 核对单设备 USB runtime suspend/resume')
     if state['ctrl'] is None:return '未读到机械臂状态帧'
     if state['foreign']:return '检测到其他指令源'
     if state['arm_status']!=0 or state['err']:
@@ -106,6 +115,9 @@ def recover_arm(port,listen_seconds=LISTEN_SECONDS):
         state=read_state(bus,listen_seconds)
         if state['foreign']:
             raise Refused('检测到其他指令源，拒绝自动恢复')
+        if not state['frames']:
+            raise Refused('CAN 总线无反馈帧（USB-CAN 适配器静默）；先按 '
+                          'docs/PI05_CAN_ALTERNATIVE_RECOVERY_20261214.md 核对单设备 USB runtime suspend/resume')
         if state['ctrl'] is None or not state['motors']:
             raise Refused('反馈不完整，无法判断状态')
         if state['arm_status']==ARM_ESTOP:
@@ -168,8 +180,9 @@ class ReturnSession(Session):
                 low=min(self.initial[j],self.goal[j])-1.2
                 high=max(self.initial[j],self.goal[j])+1.2
                 if not low<=v<=high:raise Refused(f'joint{j} 偏离回位路径')
-                if self.last_target and abs(v-self.last_target[j])>self.max_tracking_error_deg:
-                    raise Refused(f'joint{j} 跟踪误差超过 {self.max_tracking_error_deg:.1f}°')
+                tracking_limit=getattr(self,'tracking_error_limits_deg',{}).get(j,self.max_tracking_error_deg)
+                if self.last_target and abs(v-self.last_target[j])>tracking_limit:
+                    raise Refused(f'joint{j} 跟踪误差超过 {tracking_limit:.1f}°')
     def home_gripper(self):
         """压到闭合止点并读回；只发位置与力矩，不设置零点。"""
         end=time.monotonic()+GRIPPER_HOME_SECONDS
@@ -227,7 +240,8 @@ class ReturnSession(Session):
         return corrections
 
 
-def return_side(side,mode,stamp,*,root=ROOT,session_factory=None,recover=None,ready=None):
+def return_side(side,mode,stamp,*,root=ROOT,session_factory=None,recover=None,ready=None,
+                takeover_target_deg=None):
     """回位一侧：预检 → 使能 → 夹爪闭合 → 插值回位 → 验收。"""
     session_factory=session_factory or ReturnSession
     recover=recover or recover_arm
@@ -239,27 +253,75 @@ def return_side(side,mode,stamp,*,root=ROOT,session_factory=None,recover=None,re
     directory.mkdir(parents=True,exist_ok=True)
     result={'side':side,'mode':mode,'goal_deg':goal,
             'peak_speed_deg_s':PEAK_SPEED_DEG_S,'gripper_speed_mm_s':GRIPPER_SPEED_MM_S,
+            'feedback_limit_tolerance_deg':LIMIT_TOLERANCE_DEG,
             'passed':False}
     lease=CanWriterLease(port);session=None
     try:
+        lease.acquire()
         if mode=='estop':
             result['recovery_steps']=recover(port)
         else:
             ready(port)
-        lease.acquire()
         session=session_factory(port,directory,goal,config[side]['gripper_raw_m'])
         started=time.monotonic()
-        session.drain(1.5);session.check()
+        session.drain(1.5)
         if any(session.counts[c]<20 for c in CORE_FEEDBACK_CAN_IDS):
             raise Refused('核心反馈缺失')
         for j in goal:
             session.send(0x472,encode_limit_query(j));session.drain(.05)
         if len(session.limits)!=6:raise Refused('限位读回不完整')
+        bounds={j:(max(JOINT_COMMAND_LIMITS_DEG[j][0],session.limits[j]['min_angle_deg']),
+                   min(JOINT_COMMAND_LIMITS_DEG[j][1],session.limits[j]['max_angle_deg']))
+                for j in goal}
+        # 起点越界不阻断回位：测量值钳到指令限位边界，并按越界量放宽本次
+        # 反馈与跟踪容差。钳位目标只会比实测值向内，落地后的插值目标仍在限位内。
+        clamped={}
+        for j in goal:
+            if j not in session.angles:continue
+            value=session.angles[j];low,high=bounds[j]
+            if value<low:clamped[j]=value-low
+            elif value>high:clamped[j]=value-high
+        tolerance=getattr(session,'limit_tolerance_deg',LIMIT_TOLERANCE_DEG)
+        if clamped:
+            overshoot=max(abs(value) for value in clamped.values())
+            tolerance=max(tolerance,overshoot)
+            session.limit_tolerance_deg=tolerance
+            session.tracking_error_limits_deg={j:max(
+                getattr(session,'max_tracking_error_deg',max(3.,.5*PEAK_SPEED_DEG_S)),
+                abs(value)+.2) for j,value in clamped.items()}
+        result['feedback_limit_tolerance_deg']=round(tolerance,3)
+        session.check()
         session.motion_ctrl_2_payload=Session.MOTION_CTRL_2_PAYLOAD
         if session.gripper is None or not -.005<=session.gripper<=.105:
             raise Refused('夹爪反馈超出可核验数值范围')
         session.initial=dict(session.angles)
-        delta=max(abs(session.initial[j]-goal[j]) for j in goal)
+        takeover=(dict({j:max(bounds[j][0],min(value,bounds[j][1]))
+                        for j,value in session.initial.items()})
+                  if takeover_target_deg is None else dict(takeover_target_deg))
+        if takeover_target_deg is None and clamped:
+            result.update(start_limit_clamp_deg={j:round(value,3)
+                                                 for j,value in clamped.items()},
+                          takeover_target_deg=takeover,
+                          tracking_error_limits_deg=session.tracking_error_limits_deg)
+            print(json.dumps({'阶段':'起点越界钳位','side':side,
+                              '钳位_deg':result['start_limit_clamp_deg'],
+                              '接管目标_deg':{j:round(value,3) for j,value in takeover.items()},
+                              '反馈越界容差_deg':result['feedback_limit_tolerance_deg']},
+                             ensure_ascii=False),flush=True)
+        if takeover_target_deg is not None:
+            if set(takeover)!=set(goal):raise Refused('回位接管必须提供完整六关节末次下发目标')
+            for j,value in takeover.items():
+                limit=session.limits[j]
+                if not limit['min_angle_deg']<=value<=limit['max_angle_deg']:
+                    raise Refused(f'joint{j} 接管目标超出读回限位')
+                anchor_limit=5. if j==5 else 4.
+                if abs(value-session.initial[j])>anchor_limit:
+                    raise Refused(f'joint{j} 接管目标与反馈相差超过 {anchor_limit:g}°')
+            session.tracking_error_limits_deg={j:max(session.max_tracking_error_deg,
+                abs(takeover[j]-session.initial[j])+.2) for j in goal}
+            result.update(takeover_target_deg=takeover,
+                          tracking_error_limits_deg=session.tracking_error_limits_deg)
+        delta=max(max(abs(session.initial[j]-goal[j]),abs(takeover[j]-goal[j])) for j in goal)
         if delta>MAX_DELTA_DEG:
             raise Refused(f'位移 {delta:.3f}° 超过 {MAX_DELTA_DEG}°')
         duration=max(3.,1.875*delta/PEAK_SPEED_DEG_S,
@@ -279,8 +341,8 @@ def return_side(side,mode,stamp,*,root=ROOT,session_factory=None,recover=None,re
         session.check()
         session.home_gripper()
         result['gripper_home_mm']=round(session.gripper_home_feedback_m*1000,3)
-        session.hold(session.initial,.6,'原位接管')
-        session.ramp(session.initial,goal,'回位')
+        session.hold(takeover,.6,'原位接管')
+        session.ramp(takeover,goal,'回位')
         session.hold(goal,FINAL_HOLD_SECONDS,'保持')
         corrections=session.settle(goal)
         if corrections:

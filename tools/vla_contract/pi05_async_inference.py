@@ -95,7 +95,8 @@ class AsyncChunkPipeline:
     """推理生产者与按序交接者的组合；两个线程通过最新结果槽解耦。"""
     def __init__(self,*,next_observation,infer,publish,wait_accepted,should_stop,
                  clock=time,slot=None,source_age_limit_ns=DEFAULT_SOURCE_AGE_LIMIT_NS,
-                 output_age_limit_ns=DEFAULT_OUTPUT_AGE_LIMIT_NS,poll_seconds=.001):
+                 output_age_limit_ns=DEFAULT_OUTPUT_AGE_LIMIT_NS,poll_seconds=.001,
+                 prefetch_validator=None):
         if not callable(next_observation) or not callable(infer) or not callable(publish):
             raise ValueError('异步推理回调必须可调用')
         if not callable(wait_accepted) or not callable(should_stop):
@@ -112,6 +113,10 @@ class AsyncChunkPipeline:
         self._poll_seconds=poll_seconds
         self.stop_event=threading.Event()
         self._thread=None
+        self._reader=None
+        self._validator=prefetch_validator
+        self._observations=PendingSlot()
+        self.skipped_observations=0
         self._error=None
         self._stats_lock=threading.Lock()
         self.inference_calls=0
@@ -125,22 +130,52 @@ class AsyncChunkPipeline:
 
     def statistics(self):
         with self._stats_lock:
-            return {key:getattr(self,key) for key in ('inference_calls','overwritten_pending_chunks',
+            result={key:getattr(self,key) for key in ('inference_calls','overwritten_pending_chunks',
                     'dropped_stale_chunks','rejected_stale_chunks')}
+            if self._validator is not None:
+                result['skipped_observations']=self.skipped_observations
+            return result
 
     def start(self):
         if self._thread is not None:raise RuntimeError('异步推理已经启动')
+        if self._validator is not None:
+            self._reader=threading.Thread(target=self._prefetch,name='pi05-observation',daemon=True)
+            self._reader.start()
         self._thread=threading.Thread(target=self._produce,name='pi05-async-inference',daemon=True)
         self._thread.start()
 
     def stop(self,timeout=2.):
         self.stop_event.set()
         if self._thread is not None:self._thread.join(timeout=timeout)
+        if self._reader is not None:self._reader.join(timeout=timeout)
+
+    def stopped(self):
+        return self.stop_event.is_set() and all(
+            thread is None or not thread.is_alive() for thread in (self._reader,self._thread))
+
+    def _prefetch(self):
+        # 在推理期间校验、解包下一帧。永远只缓存一帧，不回放积压输入。
+        try:
+            while not self.stop_event.is_set():
+                item=self._next_observation(self.stop_event)
+                if item is None:
+                    self.stop_event.wait(self._poll_seconds)
+                elif self._observations.put(item):
+                    with self._stats_lock:self.skipped_observations+=1
+        except BaseException as error:
+            self._error=error
+            self.stop_event.set()
 
     def _produce(self):
         try:
             while not self.stop_event.is_set():
-                observation=self._next_observation(self.stop_event)
+                if self._validator is None:
+                    observation=self._next_observation(self.stop_event)
+                else:
+                    observation=self._observations.take()
+                    if observation is not None and not self._validator(observation):
+                        with self._stats_lock:self.skipped_observations+=1
+                        continue
                 if observation is None:
                     if not self.stop_event.is_set():self._clock.sleep(self._poll_seconds)
                     continue

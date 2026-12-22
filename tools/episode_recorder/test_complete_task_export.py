@@ -169,6 +169,30 @@ def test_complete_task_rejects_short_static_or_interrupted_tasks(tmp_path, kwarg
         read_task(episode)
 
 
+@pytest.mark.parametrize('reviewed,enabled,all_static,accepted',[
+    (True,True,False,True),(False,True,False,False),
+    (True,False,False,False),(True,True,True,False)])
+def test_reviewed_terminal_hold_trim_preserves_motion_and_rejects_unreviewed_or_static(reviewed,enabled,all_static,accepted):
+    start=1_800_000_000_000_000_000
+    stamps=[start+i*100_000_000 for i in range(60)]
+    meta={'mode':'task','started_at_unix_ns':start,'stopped_at_unix_ns':stamps[-1],
+          '_camera_header_stamps':{converter.CAMERAS['top_rgb']:stamps}}
+    marker={'source_topic':converter.CAMERAS['top_rgb'],'header_stamp_ns':stamps[-1],
+            'annotation_origin':'post_collection_backfill' if reviewed else 'manual',
+            'completion_basis':'user_confirmed_last_recorded_top_frame'}
+    frames=[{'__target_timestamp_ns__':stamp,'action':np.full(14,0 if all_static else min(i,40),dtype=float)}
+            for i,stamp in enumerate(stamps)]
+    if not accepted:
+        with pytest.raises(ValueError,match='静止尾'):
+            converter.trim_reviewed_terminal_hold(meta,frames,marker,['left','right'],enabled)
+    else:
+        kept,proof=converter.trim_reviewed_terminal_hold(meta,frames,marker,['left','right'],enabled)
+        assert len(kept)==50 and kept[:41]==frames[:41]
+        assert proof['trimmed_terminal_hold_frames']==10
+        assert proof['stationary_tail_ns']==900_000_000
+        assert marker['header_stamp_ns']==stamps[-1]
+
+
 def test_complete_task_real_lerobot_roundtrip(tmp_path):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     source = tmp_path / "source"

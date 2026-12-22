@@ -73,6 +73,13 @@ def test_independent_camera_rates_do_not_change_other_roles(tmp_path, monkeypatc
     assert parameters['right_wrist']['color_fps'] == 10
 
 
+def test_wrist_uvc_backend_defaults_to_kernel_driver_and_can_be_explicit(tmp_path, monkeypatch):
+    parameters = launch_parameters(tmp_path, monkeypatch)
+    assert all(parameters[r]['uvc_backend'] == 'v4l2' for r in ('left_wrist', 'right_wrist'))
+    parameters = launch_parameters(tmp_path, monkeypatch, orbbec_uvc_backend='libuvc')
+    assert all(parameters[r]['uvc_backend'] == 'libuvc' for r in ('left_wrist', 'right_wrist'))
+
+
 def test_top_lock_uses_the_top_override_instead_of_global_default(tmp_path, monkeypatch):
     parameters = launch_parameters(tmp_path, monkeypatch, camera_fps='30', top_fps='15')
     assert parameters['top']['rgb_camera.color_profile'] == '640,480,15'
@@ -85,6 +92,7 @@ def test_top_lock_uses_the_top_override_instead_of_global_default(tmp_path, monk
     ({'top_fps': '10'}, 'D455'),
     ({'left_wrist_fps': 'nan'}, 'left_wrist_fps'),
     ({'right_wrist_fps': '20'}, 'right_wrist_fps'),
+    ({'orbbec_uvc_backend': 'unknown'}, 'orbbec_uvc_backend'),
     ({'top_fps': '30', 'camera_sync': 'external_trigger'}, '相同帧率'),
 ])
 def test_invalid_or_incompatible_rate_configuration_is_rejected(tmp_path, monkeypatch, overrides, match):

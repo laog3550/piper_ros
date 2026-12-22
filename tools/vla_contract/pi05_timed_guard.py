@@ -70,6 +70,12 @@ def load_guard(path=DEFAULT):
             if (not isinstance(margins,list) or len(margins)!=6 or
                     any(type(v) not in (int,float) or not np.isfinite(v) or not base<=v<=5 for v in margins)):
                 raise ValueError('v4 joint_limit_margins_deg 必须为六个不小于基本余量且不超过 5° 的有限数值')
+        tolerances=guard.get('joint_feedback_limit_tolerances_deg')
+        if tolerances is not None:
+            base=guard['feedback_limit_tolerance_deg']
+            if (not isinstance(tolerances,list) or len(tolerances)!=6 or
+                    any(type(v) not in (int,float) or not np.isfinite(v) or not base<=v<=3 for v in tolerances)):
+                raise ValueError('v4 joint_feedback_limit_tolerances_deg 必须为六个不小于基本容差且不超过 3° 的有限数值')
         source=guard['motion_statistics']
         stats_path=(ROOT/source['path']).resolve()
         if not stats_path.is_relative_to(ROOT/'config'):raise ValueError('数据集运动统计必须位于 config 内')

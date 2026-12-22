@@ -42,4 +42,5 @@ export HF_DATASETS_OFFLINE=1
 export WANDB_MODE=disabled
 stamp="$(TZ=Asia/Shanghai /usr/bin/date +%Y%m%d_%H%M%S)"
 output="$task_root/.offline/real9999/timed_${stamp}"
+export PIPER_TIMED_WALL_SECONDS="$wall_timeout"
 exec /usr/bin/timeout --signal=TERM --kill-after=3s "${wall_timeout}s" "$runtime/venv/bin/python" -u "$task_root/tools/vla_contract/run_pi05_real_timed.py" --output-dir "$output" --profile "$task_root/config/pi05_checkpoint9999_runtime.json" --duration-seconds "$duration" "$@"

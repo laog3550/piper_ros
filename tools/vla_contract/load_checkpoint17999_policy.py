@@ -22,11 +22,13 @@ def runtime_control_spec(profile, control=None):
     return spec
 
 
-def load_policy(profile_path=ROOT/'config/pi05_checkpoint17999_runtime.json',*,progress=None):
+def load_policy(profile_path=ROOT/'config/pi05_checkpoint17999_runtime.json',*,progress=None,reuse=None):
     def notify(stage,**details):
         if progress is not None:progress(stage,**details)
     profile=json.loads(Path(profile_path).read_text())
     backend=profile.get('backend','openpi')
+    if reuse is not None and (backend!='openpi' or profile!=reuse[1]):
+        raise ValueError('常驻模型配置变化，须重新启动')
     if backend=='lerobot_pi05':
         from load_lerobot_pi05_policy import load_lerobot_policy
         return load_lerobot_policy(profile,progress=progress),profile
@@ -56,6 +58,10 @@ def load_policy(profile_path=ROOT/'config/pi05_checkpoint17999_runtime.json',*,p
     if revision!=profile['openpi_commit']:raise ValueError('OpenPI 源码版本不匹配')
     for package,wanted in [('jax','0.5.3'),('flax','0.10.2'),('orbax-checkpoint','0.11.13'),('ml-dtypes','0.4.1'),('tensorstore','0.1.74')]:
         if version(package)!=wanted:raise ValueError(f'{package} 版本不匹配')
+    # 每轮仍重算所有绑定摘要和依赖；仅跳过重复建图、权重恢复和设备拷贝。
+    if reuse is not None:
+        notify('reusing_verified_policy')
+        return reuse[0],profile
     sys.path.insert(0,str(source/'src'))
     sys.path.insert(0,str(source/'packages/openpi-client/src'))
     notify('loading_inference_libraries')
@@ -77,7 +83,11 @@ def load_policy(profile_path=ROOT/'config/pi05_checkpoint17999_runtime.json',*,p
         if any(np.asarray(getattr(value,k)).shape!=(spec['state_action_dim'],) for k in ('mean','std','q01','q99')):
             raise ValueError('归一化维度与权重的控制契约不一致')
     notify('restoring_model_parameters',device=str(jax.devices()[0]))
-    params=model_api.restore_params(checkpoint/'params',dtype=None)
+    if profile.get('restore_concurrent_gb') is not None:
+        from pi05_checkpoint_restore import restore_params_bounded
+        params=restore_params_bounded(checkpoint/'params',concurrent_gb=profile['restore_concurrent_gb'])
+    else:
+        params=model_api.restore_params(checkpoint/'params',dtype=None)
     notify('creating_model')
     model=config.load(params,remove_extra_params=False)
     model.eval()

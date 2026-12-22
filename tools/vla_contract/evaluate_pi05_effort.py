@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 from pi05_effort_scoring import score,positions,bootstrap_episode_difference,JOINTS,GRIPPERS
 from piper_pi05_openpi import (ASSET_ID,build_config,check_openpi,install_lerobot_v3_compat,
                               digest,verify_checkpoint_normalization)
+from pi05_checkpoint_restore import restore_params_bounded
 
 
 def write(path,document):
@@ -72,19 +73,24 @@ class Runner:
             control_mode='position_effort' if measured else 'position',asset_id=asset_id,assets_dir=str(checkpoint/'assets'))
         self.dc=cfg.data.create(checkpoint/'assets',self.config)
         self.inverse=transforms.Unnormalize({'actions':self.dc.norm_stats['actions']},use_quantiles=True)
-        params=model_api.restore_params(checkpoint/'params',dtype=None)
+        params=restore_params_bounded(checkpoint/'params')
         from flax import traverse_util
         flat=traverse_util.flatten_dict(params,sep='/')
         dtype_counts={}
         for value in flat.values():dtype_counts[str(value.dtype)]=dtype_counts.get(str(value.dtype),0)+int(value.size)
         self.parameter_summary={'leaves':len(flat),'lora_leaves':sum('lora' in k for k in flat),
-                                'dtype_parameter_counts':dtype_counts,'checkpoint_dtypes_preserved':True}
+                                'dtype_parameter_counts':dtype_counts,'checkpoint_dtypes_preserved':True,
+                                'restore_concurrent_gb':6}
         model=self.config.load(params,remove_extra_params=False);model.eval()
         graph,self.parameters=nnx.split(model)
         def infer(parameters,observation,rng):
             network=nnx.merge(graph,parameters);network.eval()
             return network.sample_actions(rng,observation,num_steps=10)
         self.predict=jax.jit(infer)
+        def infer_with_steps(parameters,observation,rng,*,num_steps):
+            network=nnx.merge(graph,parameters);network.eval()
+            return network.sample_actions(rng,observation,num_steps=num_steps)
+        self.predict_with_steps=jax.jit(infer_with_steps,static_argnames=('num_steps',))
         if measured:
             def loss(parameters,observation,actions,rng):
                 network=nnx.merge(graph,parameters);network.eval()

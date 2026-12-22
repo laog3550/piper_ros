@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from pi05_chunk_guard import RAW_CLOSED, gripper_command_counts
+from pi05_flow_progress import validate_progress, feedback_time
 from pi05_motion_handoff import load_return_wait_config
 from pi05_pregrasp_motion import (PregraspMotionGuard,checked_evidence,validate_parameters,
                                   flange_transform,MODEL)
@@ -48,6 +49,32 @@ def validate_settings(settings, calibration):
     side = settings.get('side')
     if side not in ('left', 'right') or side not in calibration['sides']:
         raise ValueError('抓取侧缺少实测接触配置')
+    if settings.get('support_hold') is not None:
+        from pi05_support_hold import validate_settings as validate_support_hold
+        support = validate_support_hold(settings['support_hold'])
+        if support['enabled'] and support['side'] == side:
+            raise ValueError('支撑臂保持侧不能与抓取侧相同')
+        if (support['enabled'] and support.get('model_target')
+                and not settings.get('transport_grip', {}).get('enabled')):
+            raise ValueError('模型到位保持需要独立的搬运夹持')
+    if settings.get('transport_grip') is not None:
+        from pi05_transport_grip import validate_settings as validate_transport_grip
+        transport = validate_transport_grip(settings['transport_grip'])
+        if transport['enabled'] and transport['side'] == side:
+            raise ValueError('搬运夹持侧不能与首次香蕉抓取侧相同')
+    from pi05_arm_sequence import load_settings as load_sequence
+    sequence = load_sequence(settings)
+    if sequence is not None and sequence['settings']['enabled']:
+        if (side != 'left' or not settings.get('transport_grip', {}).get('enabled')
+                or settings.get('support_hold', {}).get('enabled')
+                or settings.get('post_release_return_hold') is not None):
+            raise ValueError('示教阶段交接需要左侧首次抓取及右侧夹持，不能叠加旧支撑或回撤保持')
+    if 'progress_control' in settings:
+        validate_progress(settings['progress_control'])
+        if (not sequence or not sequence['settings']['enabled'] or motion != 'parallel_guarded'
+                or gate != 'model_intent' or commit <= 0
+                or settings['transport_grip']['arm_opening_mm'] >= settings['progress_control']['preopen_mm']):
+            raise ValueError('实测进展检查需要并行双臂流程、预张开余量和模型释放窗口')
     load_return_wait_config(settings)
     v = calibration['sides'][side]
     limits = {'stable_seconds': (v['contact_settle_seconds'], 5.),
@@ -64,6 +91,10 @@ def validate_settings(settings, calibration):
             raise ValueError('抓取流程参数无效：' + key)
     if settings['acquire_timeout_seconds'] <= settings['stable_seconds']:
         raise ValueError('接触等待期限必须长于稳定确认时间')
+    speed_override = settings.get('acquire_speed_mm_s')
+    if speed_override is not None and (type(speed_override) not in (int, float)
+            or not math.isfinite(speed_override) or not v['speed_mm_s'] <= speed_override <= 3.):
+        raise ValueError('抓取流程预紧速度须为标定速度至3.0 mm/s的有限数值')
     if gate=='model_intent':return side,v
     zone = settings.get('release_joint_bounds_rad', {})
     if not isinstance(zone, dict):
@@ -76,7 +107,7 @@ def validate_settings(settings, calibration):
 
 
 def add_grasp_flow_arguments(parser):
-    parser.add_argument('--grasp-flow-profile', type=Path, help='显式启用首次香蕉抓取流程；需要实测闭合控制及释放核验配置')
+    parser.add_argument('--grasp-flow-profile', type=Path, help='显式启用香蕉抓取及可选搬运夹持；需要实测闭合控制及释放核验配置')
     parser.add_argument('--grasp-flow-profile-sha256', help='父子进程绑定同一抓取流程配置')
 
 
@@ -106,6 +137,8 @@ def grasp_flow_from_args(parser, args, control, execution_mode='bimanual'):
             raise ValueError('右臂保持模式只允许左侧抓取流程')
         if settings.get('hold_inactive_arm_until_released') and execution_mode != 'bimanual':
             raise ValueError('释放后恢复双臂的阶段保持不能与整次固定右臂模式同时使用')
+        if settings.get('transport_grip', {}).get('enabled') and execution_mode != 'bimanual':
+            raise ValueError('右夹爪搬运保持需要双臂模型执行模式')
         return GraspFlow(settings, control.contact.profile, path=path, sha=sha)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.error(str(exc))
@@ -117,6 +150,8 @@ class GraspFlow:
         self.side, self.v = validate_settings(settings, calibration)
         self.settings = dict(settings)
         self.return_wait_config = load_return_wait_config(settings)
+        from pi05_arm_sequence import load_settings as load_sequence
+        self.sequence_config = load_sequence(settings)
         self.closing_intent=settings.get('acquire_gate','opening_window')=='closing_intent'
         self.parallel=settings.get('acquire_motion_mode','hold')=='parallel_guarded'
         self.motion_guard=PregraspMotionGuard(settings['parallel_motion'],self.side) if self.parallel else None
@@ -157,6 +192,11 @@ class GraspFlow:
         self.release_since = None
         self.outside_release_since = None
         self.release_started = None
+        self.progress = settings.get('progress_control')
+        self.release_anchor_mm = self.unloaded_since_ns = None
+        self.release_verified = False
+        self.ever_stable = False
+        self.trim_active = False
         self.release_position_m = None
         self.release_effort_nm = None
         self.bounds = None
@@ -193,7 +233,8 @@ class GraspFlow:
         if not all(math.isfinite(x) and x > 0 for x in (excursion_mm, speed_limit_mm_s)):
             raise ValueError('抓取流程缺少执行位移及速度范围')
         self.bounds = (max(0., start-excursion_mm), min(100., start+excursion_mm))
-        self.speed = min(self.v['speed_mm_s'], speed_limit_mm_s)
+        acquire_speed = self.settings.get('acquire_speed_mm_s', self.v['speed_mm_s'])
+        self.speed = min(acquire_speed, speed_limit_mm_s)
         upper=self.bounds[1] if self.closing_intent else min(self.bounds[1],self.v['max_command_mm'])
         if max(self.bounds[0], self.v['min_command_mm']) >= upper:
             raise ValueError('执行器位移范围与接触标定没有有效交集')
@@ -207,8 +248,13 @@ class GraspFlow:
                 'hold_inactive_arm_until_released':self.settings.get('hold_inactive_arm_until_released',False),
                 'post_release_return_hold':None if self.return_wait_config is None else {
                     'side':self.side,'region_sha256':self.return_wait_config['region_sha256']},
+                'support_hold':None if self.settings.get('support_hold') is None else dict(self.settings['support_hold']),
+                'transport_grip':None if self.settings.get('transport_grip') is None else dict(self.settings['transport_grip']),
+                'arm_sequence':self.settings.get('arm_sequence'),
                 'precontact_speed_source':'model_with_bounded_creep_and_global_limits' if self.parallel else None,
                 'contact_speed_mm_s':self.v['speed_mm_s'],
+                'progress_control':self.progress,
+                'acquire_speed_mm_s':self.settings.get('acquire_speed_mm_s', self.v['speed_mm_s']),
                 'absolute_opening_gate_applied':not self.closing_intent,
                 'closing_intent_requires_feasible_command':self.closing_intent,
                 'retain_latched_effort_on_model_overshoot':self.retain_latched_effort,
@@ -270,6 +316,7 @@ class GraspFlow:
         if self.last_now is not None and not 0 < now-self.last_now <= .1:
             raise GraspFlowRefused('抓取流程反馈采样周期中断')
         self.last_now = now
+        self.trim_active = False
         fb = feedback[self.arm]
         if fb['status'] is None or fb['status'] & 0x3f or not fb['status'] & 0x40:
             raise GraspFlowRefused('抓取反馈失能或故障')
@@ -410,6 +457,7 @@ class GraspFlow:
                     self.release_since = now
                 if now-self.release_since >= cfg['release_confirm_seconds']:
                     self.release_started=now
+                    self.release_anchor_mm=opening
                     self.release_position_m=float(model[self.pos])
                     self.release_effort_nm=float(model[self.effort])
                     self._phase('releasing' if cfg.get('release_commit_seconds',0.)>0 else 'released',now)
@@ -418,12 +466,31 @@ class GraspFlow:
         if self.phase=='releasing':
             if measured>v['max_effort_delta_nm']+v['deadband_nm']:
                 raise GraspFlowRefused('实际闭合负载超过已测范围')
-            if now-self.release_started>=cfg['release_commit_seconds']-1e-9:
+            if self.progress:
+                stamp = feedback_time(fb, now)
+                # 与原提交窗口并行；不把模型开口、计时结束或重复反馈当成卸载。
+                if (opening >= self.release_anchor_mm + 3. and measured < v['contact_delta_nm']
+                        and stamp > round(self.release_started*1e9)):
+                    if self.unloaded_since_ns is None:
+                        self.unloaded_since_ns = stamp
+                    self.release_verified = stamp - self.unloaded_since_ns >= 100_000_000
+                else:
+                    self.unloaded_since_ns = None
+                    self.release_verified = False
+                if now-self.release_started >= self.progress['unload_timeout_seconds'] and not self.release_verified:
+                    raise GraspFlowRefused(f'左爪未实测释放，停止回撤，开口 {opening:.2f} mm，力矩 {torque:.3f} N·m')
+            if (now-self.release_started>=cfg['release_commit_seconds']-1e-9
+                    and (not self.progress or self.release_verified)):
                 self._phase('released',now)
             else:
                 # 只保持已确认的夹爪开爪/卸载目标；关节仍使用本周期的模型过渡目标。
                 # 调用者继续逐周期检查观测，并对输出施加原执行限幅和驱动力矩限制。
                 applied=desired.copy()
+                if self.progress:
+                    if goal > gripper_command_counts(self.release_position_m,self.arm)/1000 and wanted<v['contact_delta_nm']:
+                        self.release_position_m=float(model[self.pos])
+                    if now-self.release_started>=cfg['release_commit_seconds']:
+                        applied[:6]=previous[:6]
                 applied[self.pos]=self.release_position_m
                 applied[self.effort]=self.release_effort_nm
                 return applied,self.record(model,applied,measured,opening)
@@ -449,7 +516,19 @@ class GraspFlow:
         inside=self.closing_intent or lo-.001<=opening<=hi+.001
         if inside and self.contact_anchor_mm is None:
             self.contact_anchor_mm = opening
-        valid_contact = inside and measured >= v['contact_delta_nm'] and abs(error) <= v['deadband_nm']
+        at_endpoint = previous_can_mm <= max(lo, self.bounds[0]) + .001
+        endpoint_load = measured >= max(v['contact_delta_nm'], .5 * v['max_effort_delta_nm'])
+        if (at_endpoint and endpoint_load and self.phase == 'acquiring'
+                and abs(error) > v['deadband_nm']):
+            # 已到标定闭合终点，无法再靠位置提高负载；按当前可维持的闭合负载调整锁存目标，
+            # 避免香蕉截面位置变化时一直等待不可达目标直到超时。
+            self.target_nm = v['baseline_effort_nm'] + v['closing_sign'] * min(
+                measured, v['max_effort_delta_nm'])
+            target = v['closing_sign'] * (self.target_nm - v['baseline_effort_nm'])
+            error = target - measured
+        tolerance = v['deadband_nm'] * (2. if self.phase in ('holding', 'await_fresh') else 1.)
+        contact_ok = abs(error) <= tolerance or (at_endpoint and endpoint_load)
+        valid_contact = inside and measured >= v['contact_delta_nm'] and contact_ok
         if valid_contact:
             self.samples.append((now, opening))
             while len(self.samples)>1 and self.samples[1][0] <= now-cfg['stable_seconds']:
@@ -463,6 +542,7 @@ class GraspFlow:
         if self.phase in ('holding', 'await_fresh') and self.samples and max(x[1] for x in self.samples)-min(x[1] for x in self.samples) > cfg['stable_opening_span_mm']:
             self._start(previous, previous_can_mm, np.where(np.arange(16)==self.effort, self.target_nm, model), now)
         if self.phase == 'acquiring' and stable:
+            self.ever_stable = True
             self.resume_after_ns = round(now*1e9)
             self.resume_started = now
             self._phase('await_fresh', now)
@@ -481,6 +561,15 @@ class GraspFlow:
         if self.preload_goal_mm is not None and error>control_deadband:
             # 实测静态逆映射提供缺失的预紧位置，仍逐周期受负载和全部位置/速度限幅约束。
             rate=max(rate,min(self.speed,max(0.,(self.goal_mm-self.preload_goal_mm)/dt)))
+        # 只加速初次预紧曲线后的微调；不得在持物、失载、超载或接触未证实时追加。
+        if (self.progress and not self.ever_stable and self.phase == 'acquiring'
+                and self.preload_goal_mm is not None
+                and self.goal_mm <= self.preload_goal_mm + .001
+                and 0.001 < self.goal_mm - max(lo, self.bounds[0]) <= .2
+                and endpoint_load and error > v['deadband_nm']):
+            trim = min(self.speed, v['speed_mm_s'], self.progress['trim_speed_mm_s'])
+            self.trim_active = rate < trim
+            rate = max(rate, trim)
         if abs(error) <= control_deadband and (self.closing_intent or self.goal_mm<=hi):
             rate = 0.
         self.goal_mm -= rate*dt
@@ -529,7 +618,10 @@ class GraspFlow:
                      else '已夹稳：模型动作继续更新，等待稳定后新观测放行抬升')
         if self.phase=='acquiring' and endpoint:
             message='已到闭合终点，负载尚未确认稳定；控制仍在运行'
-        return {'phase': self.phase, 'blocks_motion': self.blocks_motion,
+        if self.progress and self.phase == 'releasing':
+            message='正在核对左爪实际开口与卸载'
+        return {'release_feedback_verified':self.release_verified, 'trim_active':self.trim_active,
+                'phase': self.phase, 'blocks_motion': self.blocks_motion,
                 'message':message,'command_can_mm':command,'feedback_can_mm':opening_mm,
                 'feedback_effort_nm':self.v['baseline_effort_nm']+self.v['closing_sign']*measured,
                 'acquire_elapsed_seconds':elapsed,

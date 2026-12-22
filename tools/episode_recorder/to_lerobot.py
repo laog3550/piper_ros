@@ -16,7 +16,7 @@ from camera_source_profile import episode_profile_acceptance
 from camera_sync import causal_rgb_candidates, header_rate_stats
 from collection_contract import CONTROL_MODES, EFFORT_SOURCES, control_spec, recorded_effort_source
 from gripper_effort_labels import EffortLabels
-from piper_episode_splits import plan_episode_splits,describe_episode_split
+from piper_episode_splits import plan_episode_splits,describe_episode_split,extend_episode_splits
 from piper_control_schema import CONFIRMED_LAST_FRAME_POLICY
 
 try:
@@ -1272,6 +1272,37 @@ def complete_task_label(meta):
             "completion_frame": complete}, []
 
 
+def confirmed_last_top_frame(meta, complete):
+    headers=[stamp for stamp in meta['_camera_header_stamps'].get(CAMERAS['top_rgb'],())
+             if meta.get('ready_at_unix_ns',meta['started_at_unix_ns'])<=stamp<=meta['stopped_at_unix_ns']]
+    return bool(meta.get('mode')=='task' and headers
+        and complete.get('source_topic')==CAMERAS['top_rgb']
+        and complete.get('header_stamp_ns')==max(headers)
+        and completion_reference_ns(complete)==complete.get('header_stamp_ns')
+        and complete.get('annotation_origin')=='post_collection_backfill'
+        and complete.get('completion_basis')=='user_confirmed_last_recorded_top_frame')
+
+
+def trim_reviewed_terminal_hold(meta, selected, complete, arms, allow_confirmed_last_frame):
+    """明确复核过的末帧只裁重复静止尾，保留900ms收尾及全部前序动作。"""
+    tail=len(selected)-1
+    while tail>0 and np.allclose(selected[tail-1]['action'][:7*len(arms)],selected[-1]['action'][:7*len(arms)],
+                                rtol=0,atol=1e-5):tail-=1
+    stationary=selected[-1]['__target_timestamp_ns__']-selected[tail]['__target_timestamp_ns__']
+    original=stationary;trimmed=0
+    if stationary>=1_000_000_000:
+        if not (allow_confirmed_last_frame and tail>0 and confirmed_last_top_frame(meta,complete)):
+            fail('完整任务完成前有至少 1 秒静止尾，请复核完成时刻')
+        end=selected[tail]['__target_timestamp_ns__']+900_000_000
+        kept=[frame for frame in selected if frame['__target_timestamp_ns__']<=end]
+        trimmed=len(selected)-len(kept);selected=kept
+        stationary=selected[-1]['__target_timestamp_ns__']-selected[tail]['__target_timestamp_ns__']
+    return selected,{'stationary_tail_ns':stationary,'original_stationary_tail_ns':original,
+        'trimmed_terminal_hold_frames':trimmed,
+        **({'terminal_hold_trim_policy':'user_reviewed_last_top_frame_keep_900ms/1',
+            'training_end_target_ns':selected[-1]['__target_timestamp_ns__']} if trimmed else {})}
+
+
 def select_complete_task_frames(meta, frames, label, arms, input_format, *, allow_confirmed_last_frame=False):
     selected, coverage = select_sft_frames(meta, frames, label, arms, input_format,
         allow_confirmed_last_frame=allow_confirmed_last_frame)
@@ -1297,14 +1328,11 @@ def select_complete_task_frames(meta, frames, label, arms, input_format, *, allo
         future = list((frame.get("__action_source_header_ns__") or {}).values())
         if max(stamps) - min(stamps) >= 40_000_000 or (future and max(future) - min(future) >= 40_000_000):
             fail("完整任务的实际来源同步偏差须 <40 ms")
-    tail = len(selected) - 1
-    while tail > 0 and np.allclose(selected[tail - 1]["action"][:7 * len(arms)], selected[-1]["action"][:7 * len(arms)],
-                                   rtol=0, atol=1e-5):
-        tail -= 1
-    stationary_ns = selected[-1]["__target_timestamp_ns__"] - selected[tail]["__target_timestamp_ns__"]
-    if stationary_ns >= 1_000_000_000:
-        fail("完整任务完成前有至少 1 秒静止尾，请复核完成时刻")
-    return selected, {**coverage, "stationary_tail_ns": stationary_ns, "scope": "complete_task"}
+    selected,hold=trim_reviewed_terminal_hold(meta,selected,label['completion_frame'],arms,allow_confirmed_last_frame)
+    coverage.update(annotated_frames=len(selected),window_count=max(0,len(selected)-ACTION_HORIZON+1),
+                    annotation_coverage=len(selected)/len(frames) if frames else 0)
+    if coverage['window_count']<16:fail('裁去重复静止尾后，完整任务仍须至少31帧')
+    return selected, {**coverage,**hold, "scope": "complete_task"}
 
 
 def group_split(group_ids, test_percent, explicit=None):
@@ -1532,8 +1560,11 @@ def convert(args):
     episode_policy=None
     if getattr(args,'split_by_episode',False):
         if getattr(args,'split_groups',None):fail('Episode 随机划分不能同时指定场景组划分')
-        episode_policy=plan_episode_splits(sorted({item[8] for item in prepared}),args.split_seed,
-            args.validation_count,args.test_count)
+        source_ids=sorted({item[8] for item in prepared})
+        base_split=getattr(args,'extend_split_plan',None)
+        episode_policy=(extend_episode_splits(json.loads(Path(base_split).read_text()),source_ids,args.split_seed,
+            args.validation_count,args.test_count) if base_split else
+            plan_episode_splits(source_ids,args.split_seed,args.validation_count,args.test_count))
         split_rule=describe_episode_split(episode_policy)
         if audit_path and audit.get('split_policy')!=episode_policy:
             fail('转换器与预检审计的 Episode 划分计划不一致')
@@ -1708,6 +1739,7 @@ def main():
     parser.add_argument('--split-seed',type=int,default=20261130)
     parser.add_argument('--validation-count',type=int,default=3,help='Episode 随机划分的验证条数')
     parser.add_argument('--test-count',type=int,default=3,help='Episode 随机划分的测试条数')
+    parser.add_argument('--extend-split-plan',type=Path,help='固定此计划的旧来源归属；留出数量和种子仅用于新增来源')
     parser.add_argument('--allow-confirmed-last-frame',action='store_true',help='将用户已确认的末帧仅作完成标签，仍要求其位于连续有效来源段内；不将未同步图像作为训练帧')
     parser.add_argument('--audited-preflight',type=Path,help='复用同来源同阈值审计的预检结果；写出时仍重新逐帧核验')
     parser.add_argument('--image-writer-threads',type=int,default=0,help='并行无损图像写入线程数，默认0')

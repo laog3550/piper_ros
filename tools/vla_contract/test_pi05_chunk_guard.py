@@ -1,7 +1,7 @@
 """验证原始动作拒绝、时效、混合单位和执行限幅。"""
 import unittest
 import numpy as np
-from pi05_chunk_guard import Limiter,desired_at,transition_target,gripper_command_counts,validate,JOINTS,GRIPPERS,ActionValidationError,LOWER,UPPER
+from pi05_chunk_guard import Limiter,desired_at,transition_target,gripper_command_counts,validate,JOINTS,GRIPPERS,ActionValidationError,LOWER,UPPER,RAW_CLOSED
 
 
 class GuardTests(unittest.TestCase):
@@ -105,6 +105,25 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(gripper_command_counts(-.0011,1),0)
         self.assertEqual(gripper_command_counts(-.0013,0),500)
         self.assertEqual(gripper_command_counts(-.003,0),0)
+
+    def test_initial_closed_command_preserves_feedback_and_wire_target(self):
+        for dim in (14,16):
+            for offsets in ((-.0003,-.0003),(0.,0.),(.0002,.02),(-.0003,.02)):
+                with self.subTest(dim=dim,offsets=offsets):
+                    state=np.r_[self.state,[.09,.043]] if dim==16 else self.state.copy()
+                    state[GRIPPERS]=RAW_CLOSED+offsets
+                    original=state.copy()
+                    limiter=Limiter(state)
+                    np.testing.assert_array_equal(state,original)
+                    np.testing.assert_array_equal(limiter.initial,original)
+                    np.testing.assert_array_equal(limiter.position[JOINTS],state[JOINTS])
+                    if dim==16:np.testing.assert_array_equal(limiter.position[14:],state[14:])
+                    for arm,index in enumerate(GRIPPERS):
+                        self.assertEqual(gripper_command_counts(limiter.position[index],arm),
+                                         gripper_command_counts(state[index],arm))
+                    held=limiter.position.copy()
+                    for dt in (.001,.02,.04):
+                        np.testing.assert_array_equal(limiter.step(held,dt),held)
 
 
 if __name__=='__main__':unittest.main()

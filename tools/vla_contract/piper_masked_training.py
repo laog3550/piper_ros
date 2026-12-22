@@ -1,6 +1,7 @@
 """固定 OpenPI 的本地掩码训练扩展；不改写上游源码或预训练参数布局。"""
 import dataclasses
 import json
+import math
 from pathlib import Path
 
 import flax.nnx as nnx
@@ -32,6 +33,17 @@ def masked_mse(prediction, target, mask):
     return error.sum(axis=-1) / jnp.maximum(mask.sum(axis=-1), 1)
 
 
+def weight_first_action_loss(loss, weight=1., *, train=False):
+    """只重分配训练窗口内的监督权重；评估保持原始均匀流匹配目标。"""
+    if not math.isfinite(weight) or weight <= 0:
+        raise ValueError('首动作监督权重必须为有限正数')
+    if not train or weight == 1.:
+        return loss
+    horizon = loss.shape[-1]
+    weights = jnp.ones((horizon,), dtype=loss.dtype).at[0].set(weight)
+    return loss * weights * (horizon / (horizon - 1 + weight))
+
+
 class MaskedPi0(Pi0):
     def compute_loss(self, rng, observation, actions, *, train=False):
         mask = observation.action_mask
@@ -55,13 +67,20 @@ class MaskedPi0(Pi0):
             [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions,
             adarms_cond=[None, adarms_cond])
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon:])
-        return masked_mse(v_t, u_t, mask)
+        return weight_first_action_loss(masked_mse(v_t, u_t, mask),
+                                        getattr(self, 'first_action_loss_weight', 1.), train=train)
 
 
 @dataclasses.dataclass(frozen=True)
 class MaskedPi0Config(Pi0Config):
+    first_action_loss_weight: float = 1.
+
     def create(self, rng):
-        return MaskedPi0(self, rngs=nnx.Rngs(rng))
+        if not math.isfinite(self.first_action_loss_weight) or self.first_action_loss_weight <= 0:
+            raise ValueError('首动作监督权重必须为有限正数')
+        model = MaskedPi0(self, rngs=nnx.Rngs(rng))
+        model.first_action_loss_weight = self.first_action_loss_weight
+        return model
 
     def inputs_spec(self, *, batch_size=1):
         observation, actions = super().inputs_spec(batch_size=batch_size)

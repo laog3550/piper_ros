@@ -1,6 +1,6 @@
 """不连接硬件，验证观测缺失、参数拒绝和启动超时的可诊断性。"""
 from collections import Counter,deque
-import copy,hashlib
+import copy,hashlib,io,sys
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,11 +10,38 @@ from unittest.mock import Mock,patch
 import numpy as np
 
 from capture_pi05_live import (ROLES,ROOT,DEFAULT_CAMERA_PROFILE,input_status,local_profile,
-                               check_runtime_publishers,advance_stream_deadline)
+                               check_runtime_publishers,advance_stream_deadline,select_synchronized_input)
 import run_pi05_real_timed as runner
 
 
 class LiveStreamTests(unittest.TestCase):
+    def synchronized_fixture(self):
+        now=1_000_000_000;stamp=now-20_000_000
+        buffers={role:deque([(stamp,np.zeros((1,1,3),np.uint8),{})]) for role in ROLES}
+        for arm in ('left','right'):
+            buffers[arm]=deque([(stamp,np.zeros(7,np.float32),{'source_can_stamps_ns':[stamp]*4})])
+        efforts={'left':{stamp:-.4},'right':{stamp:-.7}}
+        return buffers,efforts,now,stamp
+
+    def test_selected_efforts_survive_cache_eviction_during_publisher_discovery(self):
+        buffers,efforts,now,stamp=self.synchronized_fixture()
+        selected=select_synchronized_input(buffers,efforts,now,'position_effort')
+        efforts['left'].clear();efforts['right'].clear()
+        self.assertEqual(selected[0],stamp)
+        np.testing.assert_allclose(selected[3],[-.4,-.7])
+
+    def test_missing_exact_2a8_effort_cannot_be_replaced_by_a_newer_sample(self):
+        buffers,efforts,now,stamp=self.synchronized_fixture()
+        efforts['left']={stamp+1:-.9}
+        self.assertIsNone(select_synchronized_input(buffers,efforts,now,'position_effort'))
+        self.assertIsNotNone(select_synchronized_input(buffers,efforts,now,'position'))
+
+    def test_synchronized_snapshot_still_rejects_old_or_skewed_sources(self):
+        buffers,efforts,now,stamp=self.synchronized_fixture()
+        self.assertIsNone(select_synchronized_input(buffers,efforts,now+200_000_000,'position_effort'))
+        buffers['left'][0][2]['source_can_stamps_ns'][0]=stamp-50_000_000
+        self.assertIsNone(select_synchronized_input(buffers,efforts,now,'position_effort'))
+
     def test_capture_schedule_does_not_add_file_processing_time_to_period(self):
         scheduled = 0.
         for index in range(1, 101):
@@ -134,6 +161,66 @@ class LiveStreamTests(unittest.TestCase):
             process=Mock()
             runner.wait_for_live_stream(process,stream,stream/'capture.log')
             process.poll.assert_not_called()
+
+    def test_single_frame_preflight_accepts_completed_capture(self):
+        with TemporaryDirectory() as directory:
+            stream=Path(directory);(stream/'capture.json').write_text('{}')
+            process=Mock()
+            runner.wait_for_live_stream(process,stream,stream/'capture.log',ready_name='capture.json')
+            process.poll.assert_not_called()
+
+    def test_missing_input_fails_before_model_loading_or_controller_start(self):
+        profile=runner.ROOT/'config/pi05_checkpoint9999_runtime.json'
+        with TemporaryDirectory(dir=runner.ROOT/'.offline') as directory:
+            root=Path(directory);out=root/'run'
+            (root/'.offline/real17999').mkdir(parents=True)
+            process=Mock();process.poll.return_value=None
+            with patch.object(runner,'ROOT',root),\
+                 patch.object(sys,'argv',['program','--output-dir',str(out),'--profile',str(profile)]),\
+                 patch.object(runner,'require_recorder_idle',return_value={'state':'idle'}),\
+                 patch.object(runner,'inspect_gpu',return_value={'passed':True}),\
+                 patch.object(runner,'start_live_capture',return_value=process) as capture,\
+                 patch.object(runner,'wait_for_live_stream',side_effect=RuntimeError('缺少 right_wrist')),\
+                 patch.object(runner,'load_policy') as load,\
+                 patch.object(runner.subprocess,'Popen') as controller,\
+                 patch('sys.stdout',new_callable=io.StringIO):
+                self.assertEqual(runner.main(),1)
+            capture.assert_called_once()
+            self.assertEqual(capture.call_args.args[0],out/'input_preflight')
+            load.assert_not_called();controller.assert_not_called()
+            process.send_signal.assert_called_once()
+            result=json.loads((out/'result.json').read_text())
+            self.assertIn('right_wrist',result['error'])
+            self.assertEqual(result['real_observation_inference_calls'],0)
+            self.assertIsNone(result['controller'])
+
+    def test_verified_input_preflight_finishes_before_model_loading(self):
+        profile=runner.ROOT/'config/pi05_checkpoint9999_runtime.json'
+        with TemporaryDirectory(dir=runner.ROOT/'.offline') as directory:
+            root=Path(directory);out=root/'run'
+            (root/'.offline/real17999').mkdir(parents=True)
+            process=Mock();process.poll.return_value=0;process.wait.return_value=0
+            def ready(_process,stream,_log,**kwargs):
+                self.assertEqual(kwargs,{'ready_name':'capture.json'})
+                stream.mkdir()
+                (stream/'capture.json').write_text(json.dumps({'source_skew_ms':12.,
+                    'oldest_source_age_ms':35.,'received':{'left_wrist':1},'rejected':{}}))
+            def load(*_args,**_kwargs):
+                process.wait.assert_called_once_with(timeout=3)
+                self.assertTrue((out/'input_preflight/capture.json').exists())
+                raise RuntimeError('测试到达模型加载阶段')
+            with patch.object(runner,'ROOT',root),\
+                 patch.object(sys,'argv',['program','--output-dir',str(out),'--profile',str(profile)]),\
+                 patch.object(runner,'require_recorder_idle',return_value={'state':'idle'}),\
+                 patch.object(runner,'inspect_gpu',return_value={'passed':True}),\
+                 patch.object(runner,'start_live_capture',return_value=process),\
+                 patch.object(runner,'wait_for_live_stream',side_effect=ready),\
+                 patch.object(runner,'load_policy',side_effect=load) as model,\
+                 patch.object(runner.subprocess,'Popen') as controller,\
+                 patch('sys.stdout',new_callable=io.StringIO):
+                self.assertEqual(runner.main(),1)
+            model.assert_called_once();controller.assert_not_called()
+            self.assertIn('测试到达模型加载阶段',json.loads((out/'result.json').read_text())['error'])
 
     def test_runtime_snapshot_is_exact_and_hash_bound_without_changing_training_profile(self):
         base=json.loads(DEFAULT_CAMERA_PROFILE.read_text())

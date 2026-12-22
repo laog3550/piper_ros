@@ -4,7 +4,7 @@ import argparse
 from datetime import datetime
 import fcntl,hashlib,io,json,math,os,shutil
 from pathlib import Path
-import shlex,signal,subprocess,threading,time
+import shlex,signal,subprocess,threading,time,sys,secrets
 from zoneinfo import ZoneInfo
 import numpy as np
 from load_checkpoint17999_policy import load_policy, runtime_control_spec, reset_policy_rng
@@ -14,6 +14,9 @@ from pi05_chunk_guard import JOINTS,LOWER,UPPER,validate,ActionValidationError
 from pi05_gripper_control import add_gripper_arguments,gripper_control_from_args
 from pi05_grasp_flow import add_grasp_flow_arguments,grasp_flow_from_args
 from pi05_recorder_gate import require_recorder_idle
+from pi05_gpu_readiness import inspect_gpu
+from pi05_camera_startup import (prepare_camera_startup,remember_camera_profile,
+    camera_failure_reason,finalize_camera_startup)
 from run_pi05_real_once import write
 from pi05_timed_guard import DEFAULT,load_guard,persist,publish_request_if_fresh,project
 
@@ -90,7 +93,7 @@ def read_grasp_progress(path,now_monotonic_ns=None):
         progress=json.loads(path.read_text())
         now=time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns
         age=(now-progress['updated_monotonic_ns'])/1e6
-        keys=('phase','message','idle_arm_side','idle_arm_held','return_hold_phase','return_hold_side',
+        keys=('phase','message','progress','right_approach_gate','trim_active','release_feedback_verified','idle_arm_side','idle_arm_held','return_hold_phase','return_hold_side','transport_grip','support_hold','arm_sequence',
               'closing_takeover_ready','closing_start_command_mm','closing_min_command_mm',
               'command_can_mm','feedback_can_mm','feedback_effort_nm',
               'model_target_effort_nm','model_effort_overshoot_ignored','effective_effort_limit_nm',
@@ -111,9 +114,19 @@ def read_grasp_progress(path,now_monotonic_ns=None):
     except (OSError,ValueError,KeyError,TypeError):return None
 
 
-def wait_for_live_stream(capture,stream,log_path,timeout_seconds=10):
+def start_live_capture(stream,camera_profile,control_mode,env,log,stream_seconds=0):
+    """只启动ROS订阅采集子进程；不启动相机驱动或复位设备。"""
+    command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --camera-source-profile '+shlex.quote(camera_profile['_path'])+' --control-mode '+shlex.quote(control_mode)+' --output-dir '+shlex.quote(str(stream))+' --stream-seconds '+f'{stream_seconds:g}'+' --stream-period-ms 100'
+    cap_env=dict(env)
+    for key in ('FASTRTPS_DEFAULT_PROFILES_FILE','FASTDDS_DEFAULT_PROFILES_FILE'):
+        cap_env[key]=str(ROOT/'config/collection_fastdds.xml')
+    return subprocess.Popen(['bash','-c',command],cwd=ROOT,env=cap_env,stdin=subprocess.DEVNULL,
+                            stdout=log,stderr=subprocess.STDOUT)
+
+
+def wait_for_live_stream(capture,stream,log_path,timeout_seconds=10,*,ready_name='latest.json'):
     deadline=time.monotonic()+timeout_seconds
-    while not (stream/'latest.json').exists():
+    while not (stream/ready_name).exists():
         if capture.poll() is not None:
             raise RuntimeError('真机观测流未启动：'+log_path.read_text()[-2000:].strip())
         if time.monotonic()>deadline:
@@ -130,10 +143,46 @@ def main():
     parser.add_argument('--duration-seconds',type=float,default=10)
     parser.add_argument('--guard-profile',type=Path,default=DEFAULT)
     parser.add_argument('--camera-source-profile',type=Path)
-    parser.add_argument('--inference-only',action='store_true',help='连续读取真机观测并验证预测、时效和静态投影，不创建CAN执行器')
+    parser.add_argument('--inference-only',action='store_true',help='连续读取真机观测并验证预测、时效和静态投影，不创建CAN执行器；相机仍按启动间隔自动重启')
+    parser.add_argument('--keep-policy',action='store_true',
+        help='成功结束后在当前终端保留 OpenPI 模型，须手动确认才开始下一轮；默认单次退出')
     add_gripper_arguments(parser)
     add_grasp_flow_arguments(parser)
     args=parser.parse_args()
+    if not args.keep_policy:
+        return run_once(parser,args)
+    if not sys.stdin.isatty() or json.loads(args.profile.read_text()).get('backend','openpi')!='openpi':
+        parser.error('保留模型仅支持交互终端中的 OpenPI')
+    return run_sessions(parser,args)
+
+
+def run_sessions(parser,args):
+    """不监听外部请求；每轮退出采集、CAN 与推理线程后才允许手动创建新会话。"""
+    cache=[]
+    start=time.monotonic()
+    wall=float(os.environ.get('PIPER_TIMED_WALL_SECONDS','inf'))
+    original=args.output_dir
+    while True:
+        old_handlers={sig:signal.getsignal(sig) for sig in (signal.SIGINT,signal.SIGTERM)}
+        try:
+            code=run_once(parser,args,cache)
+        finally:
+            for sig,handler in old_handlers.items():signal.signal(sig,handler)
+        if code or not cache:return code
+        mode='仅推理' if args.inference_only else '真机运动'
+        confirmation=f'{mode} {secrets.token_hex(3)}'
+        try:
+            reply=input(f'上一轮已结束。再次执行 {args.duration_seconds:g} 秒{mode}请输入「{confirmation}」，其他输入退出：')
+        except (EOFError,KeyboardInterrupt):
+            return 0
+        if reply!=confirmation:return 0
+        if wall-(time.monotonic()-start)<args.duration_seconds+90:
+            print('剩余总时限不足，未启动下一轮。',flush=True)
+            return 0
+        args.output_dir=original.with_name(original.name+'_repeat_'+secrets.token_hex(5))
+
+
+def run_once(parser,args,cache=None):
     gripper_control=gripper_control_from_args(parser,args)
     grasp_flow=grasp_flow_from_args(parser,args,gripper_control)
     camera_profile=local_profile(args.camera_source_profile or
@@ -152,7 +201,7 @@ def main():
         raise ValueError(f'磁盘可用空间不足：预计观测流需要 {estimated_bytes/1e9:.1f} GB，当前仅 {free_bytes/1e9:.1f} GB')
     lock=(ROOT/'.offline/real17999/inference.lock').open('a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     active=ROOT/'.offline/real17999/active_run.json'
-    started=time.monotonic();state={};mutex=threading.Lock();done=threading.Event()
+    started=time.monotonic();state={'started_at_unix_ns':time.time_ns()};mutex=threading.Lock();done=threading.Event()
     controller=None;capture=None;pipeline=None;logs=[];calls=0;submitted=0
     def event(phase,**kw):
         with mutex:
@@ -180,6 +229,20 @@ def main():
             except subprocess.TimeoutExpired:process.kill();process.wait(timeout=3)
     def register():write(active,{'kind':'timed_infer','model_pid':os.getpid(),
         'controller_pid':None if controller is None else controller.pid,'output':str(out)})
+    def check_gpu(stage):
+        report=inspect_gpu()
+        report['enforced_before_motion']=False
+        write(out/f'gpu_{stage}.json',report)
+        event('gpu_readiness',gpu_readiness=report)
+        return report
+    def finish_camera_timing(result,error=None):
+        reason=None
+        if not result.get('passed'):
+            reason=camera_failure_reason(out,error or result.get('error'))
+            if reason is None and state.get('phase')=='checking_camera_startup_interval' and isinstance(error,Exception):
+                reason='相机启动检查失败：'+str(error)
+        result.update(finalize_camera_startup(ROOT,out,reason))
+        return result
     register()
     env=dict(os.environ)
     for key,value in list(env.items()):
@@ -187,11 +250,35 @@ def main():
     try:
         event('checking_recorder')
         recorder_status=require_recorder_idle()
+        check_gpu('startup')
+        event('checking_camera_startup_interval')
+        camera_profile,camera_startup=prepare_camera_startup(ROOT,camera_profile,out,env,
+            started_at_ns=state['started_at_unix_ns'],inference_only=args.inference_only,
+            explicit_profile=args.camera_source_profile is not None)
+        event('camera_startup_ready',camera_startup=camera_startup)
+        # 先用完整同步观测检查输入，避免相机停流时仍花约一分钟加载和预热模型。
+        # 预检只保存一帧并退出；加载后的连续采集重新检查来源和时效，不复用旧观测。
+        event('checking_live_inputs')
+        preflight=out/'input_preflight'
+        preflight_log_path=out/'input_preflight.log'
+        preflight_log=preflight_log_path.open('x');logs.append(preflight_log)
+        capture=start_live_capture(preflight,camera_profile,
+            json.loads(args.profile.read_text()).get('control_mode','position'),env,preflight_log)
+        wait_for_live_stream(capture,preflight,preflight_log_path,ready_name='capture.json')
+        if capture.wait(timeout=3)!=0:
+            raise RuntimeError('真机输入预检退出异常：'+preflight_log_path.read_text()[-2000:])
+        capture=None
+        checked=json.loads((preflight/'capture.json').read_text())
+        remember_camera_profile(ROOT,camera_profile)
+        event('live_inputs_ready',input_preflight={key:checked[key] for key in
+            ('source_skew_ms','oldest_source_age_ms','received','rejected')})
         event('loading_checkpoint',checkpoint_index=json.loads(args.profile.read_text()).get('checkpoint_index'),duration_seconds=args.duration_seconds,
               gripper_control=gripper_control.metadata(),grasp_flow=None if grasp_flow is None else grasp_flow.metadata(),
               camera_source_profile={'path':camera_profile['_path'],'sha256':camera_profile['_sha256']},
               recorder_status=recorder_status)
-        began=time.perf_counter();policy,profile=load_policy(args.profile,progress=event);load_seconds=time.perf_counter()-began
+        began=time.perf_counter()
+        policy,profile=load_policy(args.profile,progress=event,**({'reuse':cache.pop()} if cache else {}))
+        load_seconds=time.perf_counter()-began
         spec=runtime_control_spec(profile,None if getattr(args,'inference_only',False) or getattr(args,'warmup_only',False) else gripper_control)
         dim=spec['state_action_dim']
         event('warming_up',load_seconds=load_seconds,checkpoint_index=profile['checkpoint_index'],checkpoint=profile['checkpoint'])
@@ -203,20 +290,20 @@ def main():
         del prediction;reset_policy_rng(policy,20261127)
         event('starting_live_stream',warmup_seconds=warm_seconds,stream_seconds=stream_seconds)
         stream=out/'live'
-        command='unset PYTHONPATH; source /opt/ros/humble/setup.bash && source /home/mips/piper_ros/install/setup.bash && exec /usr/bin/python3 '+shlex.quote(str(ROOT/'tools/vla_contract/capture_pi05_live.py'))+' --camera-source-profile '+shlex.quote(camera_profile['_path'])+' --control-mode '+shlex.quote(profile.get('control_mode','position'))+' --output-dir '+shlex.quote(str(stream))+' --stream-seconds '+f'{stream_seconds:g}'+' --stream-period-ms 100'
-        cap_env=dict(env)
-        for key in ('FASTRTPS_DEFAULT_PROFILES_FILE','FASTDDS_DEFAULT_PROFILES_FILE'):
-            cap_env[key]=str(ROOT/'config/collection_fastdds.xml')
         cap_log=(out/'capture.log').open('x');logs.append(cap_log)
-        capture=subprocess.Popen(['bash','-c',command],cwd=ROOT,env=cap_env,stdin=subprocess.DEVNULL,
-            stdout=cap_log,stderr=subprocess.STDOUT)
+        capture=start_live_capture(stream,camera_profile,profile.get('control_mode','position'),env,cap_log,stream_seconds)
         wait_for_live_stream(capture,stream,out/'capture.log')
         if args.inference_only:
             result=infer_live_without_motion(out,policy,profile,stream,capture,guard,args.duration_seconds)
+            finish_camera_timing(result)
+            write(out/'result.json',result)
             event('completed_without_motion',result=str(out/'result.json'),
                   real_observation_inference_calls=result['real_observation_inference_calls'],
                   fresh_chunks=result['fresh_chunks'],robot_commands=0)
+            if cache is not None and result['passed']:cache.append((policy,profile))
             return 0 if result['passed'] else 1
+        # 加载后补充资源快照；仅记录，不按其他计算任务的占用拒绝。
+        check_gpu('before_motion')
         ctrl_env=dict(env);ctrl_env['PYTHONPATH']=str(ROOT/'src/piper')+':'+str(ROOT/'tools/vla_contract')
         ctrl_log=(out/'controller.log').open('x');logs.append(ctrl_log)
         controller=subprocess.Popen(['/usr/bin/python3',str(ROOT/'tools/vla_contract/execute_pi05_timed.py'),
@@ -240,7 +327,7 @@ def main():
         result_path=out/'controller/result.json'
         last_capture=-1;first_pose_checked=False;motion_deadline=None;stale_since=None
         def next_observation(stop_event):
-            nonlocal last_capture,first_pose_checked,stale_since
+            nonlocal last_capture,stale_since
             while not stop_event.is_set():
                 if capture.poll() is not None:raise RuntimeError('执行期间真机观测流退出')
                 latest_path=stream/'latest.json'
@@ -270,16 +357,27 @@ def main():
                     elif time.monotonic()-stale_since>2.:raise RuntimeError('等待新鲜真机观测超时')
                     continue
                 stale_since=None
-                if not first_pose_checked:
-                    initial=json.loads((ROOT/'config/pi05_real_initial_pose_17999.json').read_text())
-                    if np.max(abs(obs['state'][JOINTS]-np.asarray(initial['state'])[JOINTS]))>np.deg2rad(1):
-                        raise ValueError('实际姿态偏离平均初始姿态超过 1°')
-                    first_pose_checked=True
                 return {'observation':obs,'observation_path':str(observation_path),'captured':captured,
                         'frame_sequence':latest['sequence']}
             return None
+        def still_usable(record):
+            if capture.poll() is not None:raise RuntimeError('执行期间真机观测流退出')
+            captured=record['captured']
+            # 预取与接管交接可能交叉；进入 GPU 前按此刻的稳定确认时间重新核对。
+            path=out/'controller/grasp_flow_state.json'
+            if path.exists():
+                barrier=json.loads(path.read_text()).get('resume_after_monotonic_ns')
+                if barrier is not None and captured.get('oldest_source_monotonic_ns',-1)<=barrier:
+                    return False
+            return observation_is_fresh(captured,now_ns=time.time_ns(),now_monotonic_ns=time.monotonic_ns())
+
         def infer(record):
-            nonlocal calls
+            nonlocal calls,first_pose_checked
+            if not first_pose_checked:
+                initial=json.loads((ROOT/'config/pi05_real_initial_pose_17999.json').read_text())
+                if np.max(abs(record['observation']['state'][JOINTS]-np.asarray(initial['state'])[JOINTS]))>np.deg2rad(1):
+                    raise ValueError('实际姿态偏离平均初始姿态超过 1°')
+                first_pose_checked=True
             began=time.perf_counter();inference_started_ns=time.time_ns()
             prediction=policy.infer(record['observation'])
             actions=np.asarray(prediction['actions'],dtype=np.float32)
@@ -345,7 +443,8 @@ def main():
                 event('executing_continuous_actions',duration_seconds=args.duration_seconds)
             return motion_deadline is not None and time.monotonic()>=motion_deadline
         pipeline=AsyncChunkPipeline(next_observation=next_observation,infer=infer,publish=publish,
-            wait_accepted=wait_accepted,should_stop=should_stop)
+            wait_accepted=wait_accepted,should_stop=should_stop,
+            prefetch_validator=still_usable if grasp_flow and grasp_flow.progress else None)
         event('live_inference_loop',duration_seconds=args.duration_seconds,async_inference=True,
               joint_interpolation=guard.get('joint_interpolation','linear'),
               chunk_transition_seconds=guard.get('chunk_transition_seconds',0.))
@@ -356,7 +455,7 @@ def main():
         except subprocess.TimeoutExpired:pass
         control=json.loads(result_path.read_text())
         result={'passed':bool(control.get('passed')),'status':control['status'],'checkpoint':profile['checkpoint'],
-            'error':control.get('error'),'guard':guard,'guard_sha256':guard_sha,'requested_motion_seconds':args.duration_seconds,
+            'error':control.get('error'),'sequence_completed':control.get('sequence_completed'),'guard':guard,'guard_sha256':guard_sha,'requested_motion_seconds':args.duration_seconds,
             'stream_seconds':stream_seconds,
             'load_seconds':load_seconds,'warmup_seconds':warm_seconds,'async_inference':True,
             'chunk_transition_seconds':guard.get('chunk_transition_seconds',0.),
@@ -365,8 +464,12 @@ def main():
             'rejected_stale_chunks':pipeline.rejected_stale_chunks,
             'async_pipeline':pipeline.statistics(),
             'output':str(out),'initial_pose_config':str(ROOT/'config/pi05_real_initial_pose_17999.json')}
+        finish_camera_timing(result)
         write(out/'result.json',result);event('completed' if result['passed'] else 'stopped',result=str(out/'result.json'),
             motion_cycles=control['motion_cycles'],actual_motion=control.get('actual_motion'),error=control.get('error'))
+        if (cache is not None and result['passed'] and control.get('sequence_completed') is True
+                and pipeline.stopped()):
+            cache.append((policy,profile))
         return 0 if result['passed'] else 1
     except BaseException as error:
         if pipeline is not None:pipeline.stop()
@@ -386,6 +489,8 @@ def main():
             'dropped_stale_chunks':None if pipeline is None else pipeline.dropped_stale_chunks,'controller':control}
         result['rejected_stale_chunks']=None if pipeline is None else pipeline.rejected_stale_chunks
         result['async_pipeline']=None if pipeline is None else pipeline.statistics()
+        result['gpu_readiness']=state.get('gpu_readiness')
+        finish_camera_timing(result,error)
         write(out/'result.json',result);event('stopped',error_type=type(error).__name__,error=message,result=str(out/'result.json'))
         return 1
     finally:

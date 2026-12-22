@@ -119,6 +119,9 @@ class Limiter:
             raise ValueError('关节指令限位余量过大')
         self.position=self.initial.copy()
         self.position[JOINTS]=np.clip(self.position[JOINTS],self.command_lower,self.command_upper)
+        # 反馈可能略低于标定闭合零点；起始指令须与 step 的闭合边界一致。
+        # 保留 initial 中的原始反馈，两种 raw 值编码出的 CAN 开口均为 0。
+        self.position[GRIPPERS]=np.maximum(self.position[GRIPPERS],RAW_CLOSED)
         settings=np.asarray([joint_velocity_deg_s,joint_excursion_deg,
                              gripper_velocity_mm_s,gripper_excursion_mm],dtype=float)
         if not np.isfinite(settings).all() or np.any(settings<=0):raise ValueError('限幅参数必须为有限正数')

@@ -11,7 +11,10 @@ import os
 
 def generate_launch_description():
     profile = os.path.join(get_package_share_directory('piper'), 'config', 'direct_can_fastdds.xml')
-    can_environment = {'FASTRTPS_DEFAULT_PROFILES_FILE': profile,
+    # 只读 CAN 解码进程需要用户目录中已安装的 piper_sdk；
+    # 采集终端可能继承 GUI 为兼容 OpenCV 设置的 PYTHONNOUSERSITE=1。
+    can_environment = {'PYTHONNOUSERSITE': '',
+                       'FASTRTPS_DEFAULT_PROFILES_FILE': profile,
                        'FASTDDS_DEFAULT_PROFILES_FILE': profile,
                        'RMW_FASTRTPS_USE_QOS_FROM_XML': '1',
                        'RMW_FASTRTPS_PUBLICATION_MODE': 'ASYNCHRONOUS'}

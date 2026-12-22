@@ -1,5 +1,5 @@
 """不连接 CAN，验证录制服务失联、忙碌及提前拒绝模型启动。"""
-import io,json,socket,sys,tempfile,unittest
+import io,json,socket,sys,tempfile,threading,unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock,patch
@@ -9,6 +9,51 @@ import run_pi05_real_timed as runner
 
 
 class RecorderGateTests(unittest.TestCase):
+    def test_configured_real_unix_service_accepts_status_only(self):
+        for explicit in (False,True):
+            with self.subTest(explicit=explicit),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);output=root/'episodes';output.mkdir()
+                path=root/'custom.sock' if explicit else output/'recorder.sock'
+                config={'output_dir':str(output)}
+                if explicit:config['socket_path']=str(path)
+                config_path=root/'recorder.json';config_path.write_text(json.dumps(config))
+                requests=[];errors=[]
+                with socket.socket(socket.AF_UNIX) as server:
+                    server.bind(str(path));server.listen(1);server.settimeout(2)
+                    def serve():
+                        try:
+                            connection,_=server.accept()
+                            with connection:
+                                connection.settimeout(2)
+                                requests.append(json.loads(connection.recv(65536)))
+                                connection.sendall(b'{"ok":true,"result":{"state":"idle"}}')
+                        except Exception as exc:errors.append(str(exc))
+                    thread=threading.Thread(target=serve,daemon=True);thread.start()
+                    try:
+                        with patch.object(gate,'RECORDER_CONFIG_PATH',config_path):
+                            self.assertEqual(gate.require_recorder_idle(),{'state':'idle'})
+                    finally:thread.join(timeout=3)
+                self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
+                self.assertEqual(requests,[{'action':'status'}])
+
+    def test_config_changes_are_resolved_at_check_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config=Path(directory)/'recorder.json'
+            with patch.object(gate,'RECORDER_CONFIG_PATH',config):
+                for name in ('first','second'):
+                    output=Path(directory)/name;config.write_text(json.dumps({'output_dir':str(output)}))
+                    self.assertEqual(gate.recorder_socket_path(),output/'recorder.sock')
+
+    def test_missing_or_invalid_config_fails_before_connecting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config=Path(directory)/'recorder.json'
+            for contents in (None,'bad-json','[]','{}','{"socket_path":""}'):
+                with self.subTest(contents=contents):
+                    if contents is not None:config.write_text(contents)
+                    with patch.object(gate,'RECORDER_CONFIG_PATH',config),patch.object(gate.socket,'socket') as connection:
+                        with self.assertRaises(gate.RecorderStatusError):gate.require_recorder_idle()
+                    connection.assert_not_called()
+
     def query(self,payload):
         connection=MagicMock()
         connection.__enter__.return_value=connection

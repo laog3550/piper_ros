@@ -625,6 +625,55 @@ class FlowTests(unittest.TestCase):
                 self.assertGreaterEqual(previous,43.6-1e-9)
                 self.assertTrue(r['blocks_motion'])
 
+    def acquiring_flow(self,parallel=True,speed=None):
+        flow=self.closing_flow(parallel=parallel)
+        if speed is not None:
+            flow.settings['acquire_speed_mm_s']=speed
+            flow.configure(initial_can_positions=[.075,.02],excursion_mm=100.,speed_limit_mm_s=452.)
+        self.start_closing(flow)
+        previous=44.2
+        for _ in range(10):
+            output,_=self.call(flow,gap=44.1,goal=previous-.01,previous=previous,force=-.2,target=-.4)
+            previous=(output[6]-RAW_CLOSED[0])*1000
+            if flow.phase=='acquiring':break
+        self.assertEqual(flow.phase,'acquiring')
+        return flow,previous
+
+    def test_acquire_speed_override_is_bounded_and_speeds_preload(self):
+        flow,previous=self.acquiring_flow(speed=2.0)
+        self.assertAlmostEqual(flow.speed,2.0)
+        self.assertEqual(flow.metadata()['acquire_speed_mm_s'],2.0)
+        nxt,record=self.call(flow,gap=43.6,goal=43.6,previous=previous,force=-.25,target=-.4)
+        command=(nxt[6]-RAW_CLOSED[0])*1000
+        self.assertAlmostEqual(previous-command,.04,delta=.002)
+        for value in [.4,3.5,float('nan')]:
+            cfg=settings();cfg.update(acquire_gate='closing_intent',closing_intent_travel_mm=5.,
+                closing_intent_confirm_seconds=.1,release_gate='model_intent',acquire_speed_mm_s=value)
+            cfg.pop('approach_mm');cfg.pop('open_margin_mm')
+            with self.subTest(value=value),self.assertRaises(ValueError):
+                GraspFlow(cfg,{'sides':{'left':derive_side(calibration_record())}})
+
+    def test_closure_endpoint_accepts_reachable_closing_load_but_not_weak_contact(self):
+        flow,previous=self.acquiring_flow(speed=2.0)
+        for _ in range(30):
+            output,record=self.call(flow,gap=44.,goal=43.6,previous=previous,force=-.25,target=-.3)
+            previous=(output[6]-RAW_CLOSED[0])*1000
+            if flow.phase=='await_fresh':break
+        self.assertEqual(flow.phase,'await_fresh')
+        self.assertAlmostEqual(flow.target_nm,-.25)
+        flow,previous=self.acquiring_flow(speed=2.0)
+        for _ in range(30):
+            output,_=self.call(flow,gap=44.,goal=43.6,previous=previous,force=-.1,target=-.3)
+            previous=(output[6]-RAW_CLOSED[0])*1000
+        self.assertEqual(flow.phase,'acquiring')
+
+    def test_holding_tolerates_small_load_fluctuation_without_losing_confirmed_grip(self):
+        flow=self.holding()
+        output,record=self.call(flow,force=-.27,target=-.3)
+        self.assertEqual(flow.phase,'holding')
+        output,record=self.call(flow,force=0.,target=-.3)
+        self.assertEqual(flow.phase,'acquiring')
+
     def test_bounded_contact_plant_reaches_stability_for_both_closing_signs(self):
         for sign in (-1,1):
             flow=self.armed(sign);previous=44.1;force=0.;phases=[]

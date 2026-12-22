@@ -2,7 +2,9 @@
 """持续接收新鲜模型动作块，按指定时长执行限幅闭环测试。"""
 import argparse
 from datetime import datetime
+import gc
 import hashlib
+import io
 import json
 from pathlib import Path
 import secrets
@@ -26,21 +28,34 @@ from pi05_action_interpolation import ActionInterpolator
 from pi05_control_diagnostics import ControlTiming
 from pi05_can_journal import CanFrameJournal
 from pi05_grasp_flow import add_grasp_flow_arguments,grasp_flow_from_args
+from pi05_support_hold import SupportArmHold
+from pi05_support_target import GoalSupportArmHold
+from pi05_flow_progress import FlowProgress
+from pi05_transport_grip import TransportGripHold,ApproachSettleGate
+from pi05_arm_sequence import ArmSequence
 from pi05_chunk_guard import (Limiter,validate,gripper_command_counts,JOINTS,RAW_CLOSED,
                              EXECUTION_MODES,execution_actions,validate_execution_packet,
                              model_state_from_can_feedback)
 from pi05_timed_guard import DEFAULT,load_guard,effective_limits,validate_packet,state_deviation_limit_deg
 
 
+def json_scalar(value):
+    """把 numpy 标量转为原生 JSON 类型，避免单个字段让状态落盘或结果写盘失败。"""
+    if isinstance(value,np.generic):
+        return value.item()
+    raise TypeError(f'Object of type {type(value).__name__} is not JSON serializable')
+
+
 def atomic(path,value):
     temporary=path.with_suffix('.tmp.json')
-    temporary.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n')
+    temporary.write_text(json.dumps(value,ensure_ascii=False,indent=2,default=json_scalar)+'\n')
     temporary.replace(path)
 
 
 class ControlledArm(GripperSession):
     async_can_log=True
     fast_can_receive=True
+    skip_high_speed=True
     def __init__(self,port,directory):
         super().__init__(port,directory)
         self.tracking_deviation_deg=3.
@@ -85,14 +100,16 @@ def main():
         parser.error('连续运动时长须为不小于 0.1 秒的有限数值')
     guard,guard_sha=load_guard(args.guard_profile)
     if (grasp_flow is not None and (grasp_flow.settings.get('hold_inactive_arm_until_released')
-            or grasp_flow.return_wait_config is not None)
+            or grasp_flow.return_wait_config is not None
+            or grasp_flow.settings.get('support_hold',{}).get('enabled')
+            or grasp_flow.settings.get('transport_grip',{}).get('enabled'))
             and guard.get('chunk_transition_seconds',0.)<=0):
-        raise ValueError('阶段保持恢复双臂需要启用连续动作块过渡')
+        raise ValueError('阶段保持和支撑臂恢复需要启用连续动作块过渡')
     profile_path=args.profile.resolve()
     if not profile_path.is_relative_to(ROOT):raise ValueError('控制配置超出项目目录')
     profile_bytes=profile_path.read_bytes()
     profile=json.loads(profile_bytes)
-    runtime_control_spec(profile,gripper_control)
+    dim=runtime_control_spec(profile,gripper_control)['state_action_dim']
     expected=profile['checkpoint']
     profile_sha256=hashlib.sha256(profile_bytes).hexdigest()
     output=args.output_dir.resolve()
@@ -103,12 +120,33 @@ def main():
             'status':'preparing','motion_cycles':0,'execution_mode':args.execution_mode,'guard':guard,'guard_sha256':guard_sha,
             'gripper_control':gripper_control.metadata()}
     current=None;right_hold=None;right_hold_effort=None;actual_samples=[];right_command_counts=set();journal=None
-    stage_hold=None;return_hold=None
+    stage_hold=None;return_hold=None;arm_sequence=None;grasp_approach_gate=None
+    progress=FlowProgress(grasp_flow.progress) if grasp_flow is not None and grasp_flow.progress else None
+    sequence_enabled=bool(grasp_flow is not None and grasp_flow.sequence_config is not None
+                          and grasp_flow.sequence_config['settings']['enabled'])
+    if sequence_enabled and (dim!=16 or not gripper_control.measured or args.execution_mode!='bimanual'):
+        raise ValueError('示教双臂阶段交接需要16维实测力矩双臂执行')
     accepted_chunks=[];rejected_chunks=[];first_command_ns=None;last_command_ns=None
     held_chunks=[];grasp_record=None;failure_sample=None
     max_control_dt=0.
     timing=ControlTiming(time);timing.mark('preparing')
     result['grasp_flow']=None if grasp_flow is None else grasp_flow.metadata()
+    support_hold=None
+    if grasp_flow is not None and grasp_flow.settings.get('support_hold',{}).get('enabled'):
+        if not gripper_control.measured or dim!=16:
+            raise ValueError('支撑臂保持需要16维实测力矩反馈控制')
+        support_type=GoalSupportArmHold if grasp_flow.settings['support_hold'].get('model_target') else SupportArmHold
+        support_hold=support_type(grasp_flow.settings['support_hold'],dim=dim)
+        if support_hold.arm==grasp_flow.arm:
+            raise ValueError('支撑臂保持侧不能与抓取侧相同')
+    result['support_hold']=None if support_hold is None else support_hold.metadata()
+    transport_grip=None
+    if grasp_flow is not None and grasp_flow.settings.get('transport_grip',{}).get('enabled'):
+        if not gripper_control.measured or dim!=16 or args.execution_mode!='bimanual':
+            raise ValueError('搬运夹持需要16维实测力矩双臂执行')
+        transport_grip=TransportGripHold(grasp_flow.settings['transport_grip'],closing_sign=gripper_control.signs[1])
+    result['transport_grip']=None if transport_grip is None else transport_grip.metadata()
+    support_goal_transition=None
     def pump(seconds):
         deadline=time.monotonic()+seconds
         while time.monotonic()<deadline:
@@ -119,6 +157,18 @@ def main():
                     if not arm.receive(timeout=0):break
                     received=True
             if not received:time.sleep(min(.0005,max(0,deadline-time.monotonic())))
+        # 控制周期偶尔超过 20 ms 时，上面的接收窗口会被压到最小 1 ms；
+        # 若此时直接进入下一周期，未排空的反馈会逐周期累积，最终触发停流年龄拒绝。
+        # 这里补一个很短的排空窗口：只处理已到达的帧，时间上限远小于抓取流程
+        # 100 ms 的采样周期，也不按帧数硬跑，避免连续到达时把控制周期拉长。
+        drain_deadline=time.monotonic()+.003
+        while time.monotonic()<drain_deadline:
+            received=False
+            for arm in arms:
+                for _ in range(8):
+                    if not arm.receive(timeout=0):break
+                    received=True
+            if not received:break
     def actual_state():
         values=[]
         for arm in arms:
@@ -126,8 +176,10 @@ def main():
             values.extend([*[float(np.deg2rad(arm.angles[j])) for j in range(1,7)],arm.gripper])
         if gripper_control.measured:values.extend(arm.gripper_effort_nm for arm in arms)
         return model_state_from_can_feedback(values)
-    def command(state,control_dt=.02):
+    def command(state,control_dt=.02,guarded_arm=None):
         gripper_commands=[]
+        if arm_sequence is not None and not np.array_equal(state,arm_sequence.apply(state)):
+            raise Refused('非工作臂目标偏离阶段锁定指令')
         if stage_hold is not None and stage_hold.active:
             if not np.array_equal(state[stage_hold.indices],stage_hold.target[stage_hold.indices]):
                 raise Refused('空闲臂目标偏离本阶段锁定的保持目标')
@@ -140,6 +192,13 @@ def main():
                 raise Refused('右臂目标偏离本次锁定的保持目标')
         if right_hold_effort is not None and state[15]!=right_hold_effort:
             raise Refused('右夹爪力矩目标偏离本次锁定的保持目标')
+        if support_hold is not None and support_hold.active:
+            if (not np.array_equal(state[support_hold.hold_indices],support_hold.target[support_hold.hold_indices])
+                    or (support_hold.effort is not None and state[support_hold.effort]!=support_hold.target[support_hold.effort])):
+                raise Refused('支撑臂目标偏离本次锁定的保持目标')
+        if transport_grip is not None and transport_grip.active:
+            if not np.array_equal(state[transport_grip.held_indices],transport_grip.target[transport_grip.held_indices]):
+                raise Refused('右臂接触验证或搬运夹持目标偏离已锁存指令')
         plans=[]
         for index,arm in enumerate(arms):
             offset=index*7
@@ -149,10 +208,20 @@ def main():
             for j,value in target.items():
                 limit=arm.limits[j]
                 if not limit['min_angle_deg']<=value<=limit['max_angle_deg']:raise Refused('目标超出本次读回限位')
+            support_frozen=bool(support_hold is not None and support_hold.active and index==support_hold.arm)
+            transport_frozen=bool(transport_grip is not None and transport_grip.active and index==transport_grip.arm)
+            phase_frozen=bool(arm_sequence is not None and arm_sequence.gripper_frozen(index))
+            frozen=support_frozen or transport_frozen or phase_frozen or guarded_arm==index
+            temporary_cap = transport_grip.empty_effort_cap_nm if transport_grip is not None and index == 1 else None
+            if temporary_cap is not None:temporary_cap = min(temporary_cap, gripper_control.fixed.effort_nm[index])
             payload,gripper_command=gripper_control.command(state[offset+6],index,
                 target_effort_nm=state[14+index] if gripper_control.measured else None,
                 actual_effort_nm=arm.gripper_effort_nm,actual_position_m=arm.gripper,status=arm.gripper_status,
-                execution_dt=control_dt)
+                execution_dt=control_dt,freeze=frozen,rebase_on_change=progress is not None,
+                effort_cap_nm=temporary_cap)
+            gripper_command.update(support_hold_frozen=support_frozen,transport_grip_frozen=transport_frozen,
+                                   phase_hold_frozen=phase_frozen,
+                                   feedback_control_frozen=frozen,progress_hold=guarded_arm==index)
             counts=int.from_bytes(payload[:4],'big',signed=True)
             if stage_hold is not None and stage_hold.active and index==stage_hold.arm:
                 if counts!=gripper_command_counts(stage_hold.target[offset+6],index):
@@ -166,6 +235,11 @@ def main():
         return gripper_commands
     def sample_actual():
         value=actual_state();actual_samples.append(value.copy());return value
+    # 控制与接收循环期间关闭自动循环 GC：轨迹和帧诊断对象累积后，世代回收
+    # 可能造成数十毫秒的 stop-the-world 停顿并触发 CAN 帧龄拒绝；引用计数仍
+    # 会即时释放无环对象，进程生命周期短，退出前恢复。
+    gc_was_enabled=gc.isenabled()
+    gc.disable()
     try:
         journal=TrajectoryJournal(output/'trajectory.jsonl')
         recorder_idle()
@@ -175,6 +249,9 @@ def main():
             arms.append(ControlledArm('can_'+side,directory))
             arms[-1].tracking_deviation_deg=guard.get('tracking_deviation_deg',3.)
             arms[-1].limit_tolerance_deg=guard.get('feedback_limit_tolerance_deg',0.)
+            per_joint=guard.get('joint_feedback_limit_tolerances_deg')
+            if per_joint is not None:
+                arms[-1].joint_limit_tolerances_deg={j:float(per_joint[j-1]) for j in range(1,7)}
         pump(1.5)
         for arm in arms:
             arm.check()
@@ -198,15 +275,15 @@ def main():
             oldest=request.get('oldest_source_monotonic_ns')
             if oldest is not None:return (time.monotonic_ns()-oldest)/1e6
             return (time.time_ns()-request['oldest_source_timestamp_ns'])/1e6
-        def read_packet(last_sequence):
-            request=json.loads((output/'request.json').read_text())
+        def read_packet(last_sequence,request):
             sequence=request['sequence']
             if not isinstance(sequence,int) or sequence!=last_sequence+1:raise Refused('动作块序号不连续或重复')
             if request['token']!=token:raise Refused('动作块不属于本次控制会话')
             if request.get('execution_mode')!=args.execution_mode:raise Refused('动作块执行模式与本控制器不一致')
             actions_path=Path(request['actions_path']).resolve()
             if not actions_path.is_relative_to(output.parent) or 'tjp' in str(actions_path):raise Refused('动作文件路径超出本次会话')
-            if hashlib.sha256(actions_path.read_bytes()).hexdigest()!=request['actions_sha256']:raise Refused('动作文件摘要不匹配')
+            payload=actions_path.read_bytes()
+            if hashlib.sha256(payload).hexdigest()!=request['actions_sha256']:raise Refused('动作文件摘要不匹配')
             if request['checkpoint']!=expected:raise Refused('动作块不是指定 checkpoint 的输出')
             if request.get('profile_sha256',profile_sha256)!=profile_sha256:
                 raise Refused('推理与控制器的固定配置摘要不一致')
@@ -216,7 +293,7 @@ def main():
                     raise Refused('推理与执行器抓取流程配置不一致')
                 if type(request.get('oldest_source_monotonic_ns')) is not int:
                     raise Refused('抓取流程需要全部传感器的单调时间戳')
-            with np.load(actions_path,allow_pickle=False) as data:
+            with np.load(io.BytesIO(payload),allow_pickle=False) as data:
                 if str(data['execution_mode'].item())!=args.execution_mode:raise Refused('动作文件中的执行模式不一致')
                 actions,state,projections=validate_packet(data['raw_actions'],data['actions'],data['observed_state'],
                     lower,upper,guard['projection_margin_deg'],args.execution_mode,
@@ -246,9 +323,9 @@ def main():
             if not 0<=elapsed<1.6:raise Refused('模型动作块已过期')
             request['projection_count']=len(projections)
             return request,actions,state,current,reference_monotonic,elapsed,sequence
-        def receive_packet(last_received):
+        def receive_packet(last_received,incoming):
             try:
-                packet=read_packet(last_received)
+                packet=read_packet(last_received,incoming)
                 return packet,packet[-1]
             except StalePacket as exc:
                 rejected_chunks.append(exc.record)
@@ -259,10 +336,11 @@ def main():
             pump(.01);actual_state()
             path=output/'request.json'
             if path.exists():
-                incoming_sequence=json.loads(path.read_text())['sequence']
+                incoming=json.loads(path.read_text())
+                incoming_sequence=incoming['sequence']
                 if incoming_sequence<last_received_sequence:raise Refused('收到回退的动作块序号')
                 if incoming_sequence>last_received_sequence:
-                    packet,last_received_sequence=receive_packet(last_received_sequence)
+                    packet,last_received_sequence=receive_packet(last_received_sequence,incoming)
             if time.monotonic()>deadline:raise Refused('等待新鲜模型动作块超时')
         request,actions,state,current,reference,elapsed,sequence=packet
         observed_state=state.copy()
@@ -279,7 +357,23 @@ def main():
                         limit_margin_deg=guard.get('command_limit_margin_deg',0.),
                         joint_limit_margins_deg=guard.get('joint_limit_margins_deg'),
                         driver_lower=lower,driver_upper=upper)
-        if grasp_flow is not None and grasp_flow.settings.get('hold_inactive_arm_until_released'):
+        if isinstance(support_hold,GoalSupportArmHold):
+            joints=support_hold.joints;driver=slice(support_hold.arm*6,support_hold.arm*6+6)
+            support_hold.configure_goal_limits(
+                np.maximum(limiter.command_lower[driver],limiter.initial[joints]-limiter.radius[joints]),
+                np.minimum(limiter.command_upper[driver],limiter.initial[joints]+limiter.radius[joints]))
+        if sequence_enabled:
+            joint_indices=np.r_[np.arange(6),np.arange(7,13)]
+            arm_sequence=ArmSequence(grasp_flow.sequence_config,limiter.position,
+                np.maximum(limiter.command_lower,limiter.initial[joint_indices]-limiter.radius[joint_indices]),
+                np.minimum(limiter.command_upper,limiter.initial[joint_indices]+limiter.radius[joint_indices]))
+            grasp_approach_gate=ApproachSettleGate(
+                preopen_mm=grasp_flow.progress['preopen_mm'] if progress else None,
+                closing_sign=transport_grip.sign,
+                travel_mm=transport_grip.settings['closing_travel_mm'],
+                min_open_mm=transport_grip.settings['arm_opening_mm'] if transport_grip is not None else 5.)
+            result['arm_sequence']=dict(grasp_flow.settings['arm_sequence'])
+        if not sequence_enabled and grasp_flow is not None and grasp_flow.settings.get('hold_inactive_arm_until_released'):
             # 锁定经过指令限位投影后的起始目标；后续观测不能改写它。
             stage_hold=InactiveArmHold(limiter.position,active_side=grasp_flow.side)
         if grasp_flow is not None and grasp_flow.return_wait_config is not None:
@@ -300,18 +394,21 @@ def main():
         last_command_velocity=np.zeros_like(limiter.position)
         def effective_motion(value):
             value=value if stage_hold is None else stage_hold.apply(value)
-            return value if return_hold is None else return_hold.apply(value)
+            value=value if return_hold is None else return_hold.apply(value)
+            value=value if support_hold is None else support_hold.apply(value)
+            value=value if arm_sequence is None else arm_sequence.apply(value)
+            return value if transport_grip is None else transport_grip.apply(value)
         def begin_transition(anchor_time):
             resume_transitions.clear()
             if transition is None:return 0.
             transition.begin(effective_motion(actions),effective_motion(state),reference/1e9,
                 position=limiter.position,velocity=last_command_velocity,anchor_time=anchor_time)
             return float(np.rad2deg(np.max(abs(transition.offset[JOINTS]))))
-        def resume_arm(hold,anchor_time):
+        def resume_arm(hold,anchor_time,*,key=None,indices=None):
             curve=VelocityContinuousTransition(transition_seconds,interpolation=interpolation)
             curve.begin(effective_motion(actions),effective_motion(state),reference/1e9,position=limiter.position,
                 velocity=last_command_velocity,anchor_time=anchor_time)
-            resume_transitions[hold.arm]=(hold.indices,curve)
+            resume_transitions[hold.arm if key is None else key]=(hold.indices if indices is None else indices,curve)
             return curve
         initial_offset=limiter.position-effective_motion(action_curve.position(elapsed))
         result.update(status='executing',checkpoint=expected,input_state=observed_state.tolist(),
@@ -338,7 +435,7 @@ def main():
             if incoming['sequence']<last_received_sequence:raise Refused('收到回退的动作块序号')
             if incoming['sequence']>last_received_sequence:
                 timing.mark('packet_load_and_ack')
-                packet,last_received_sequence=receive_packet(last_received_sequence)
+                packet,last_received_sequence=receive_packet(last_received_sequence,incoming)
                 if packet is not None:
                     new_request,new_actions,new_state,feedback,new_reference,new_elapsed,new_sequence=packet
                     last_valid_packet=time.monotonic()
@@ -388,11 +485,14 @@ def main():
                     desired[indices]=resumed[indices]
                     transition_weight=max(transition_weight,curve.weight(now_mono))
             control_dt=min(.04,max(.001,dt))
+            guarded_arm=None
             grasp_phase_changed=False
             if grasp_flow is not None:
                 failure_sample={'model_desired':model_desired.tolist(),'actual':actual.tolist(),'feedback':feedback,
                                 'previous_can_mm':gripper_control.contact.previous[grasp_flow.arm],
                                 'minimum_command_mm':grasp_flow.v['min_command_mm']}
+                if progress:
+                    progress.check(now_mono,actual,limiter.position,feedback,arm_sequence,grasp_flow,transport_grip)
                 desired,grasp_record=grasp_flow.step(desired,actual,limiter.position,feedback,
                     previous_can_mm=gripper_control.contact.previous[grasp_flow.arm],
                     now=now_mono,dt=control_dt,model_intent=model_desired)
@@ -412,7 +512,129 @@ def main():
                     transition_weight=max(transition_weight,curve.weight(now_mono))
                     if gripper_control.contact is not None:
                         gripper_control.contact.disabled.discard(stage_hold.arm)
+            if (support_hold is not None and grasp_flow is not None and grasp_flow.phase=='released'
+                    and (transport_grip is None or transport_grip.confirmed or support_hold.active)):
+                other_held=((stage_hold is not None and stage_hold.active and stage_hold.arm==support_hold.other)
+                            or (return_hold is not None and return_hold.active and return_hold.arm==support_hold.other))
+                support_event=support_hold.update(now=now_mono,actual=actual,command=limiter.position,
+                    feedback=feedback,predicted=actions,observed=state,elapsed=elapsed,other_held=other_held,sequence=sequence)
+                if support_event=='target_selected':
+                    support_goal_transition=VelocityContinuousTransition(support_hold.cfg['transition_seconds'],interpolation=interpolation)
+                    support_goal_transition.begin(np.tile(support_hold.target,(16,1)),support_hold.target,now_mono,
+                        position=limiter.position,velocity=last_command_velocity,anchor_time=now_mono)
+                if support_event=='locked' and transition is not None and transition.offset is not None:
+                    # 锁存发生在当前块过渡开始之后；清掉支撑臂过渡偏置，保持期间只执行锁定目标。
+                    transition.offset[support_hold.hold_indices]=0.
+                    transition.velocity_offset[support_hold.hold_indices]=0.
+                if support_event=='released':
+                    curve=resume_arm(support_hold,command_anchor_time)
+                    resumed=curve.apply(effective_motion(model_desired),now_mono)
+                    desired=desired.copy();desired[support_hold.hold_indices]=resumed[support_hold.hold_indices]
+                    transition_weight=max(transition_weight,curve.weight(now_mono))
+                    if gripper_control.contact is not None:
+                        gripper_control.contact.disabled.discard(support_hold.arm)
+                if grasp_record is not None:
+                    grasp_record['support_hold']=support_hold.record()
+            if (transport_grip is not None and grasp_flow.phase=='released'
+                    and (arm_sequence is None or transport_grip.active or (
+                        arm_sequence.phase in ('right_lift','left_lid','right_place','left_settle','right_final') and not arm_sequence.final_ready))):
+                release_allowed=(not isinstance(support_hold,GoalSupportArmHold) or support_hold.allows_gripper_release)
+                if arm_sequence is not None:release_allowed=arm_sequence.allows_gripper_release
+                was_settling=transport_grip.phase=='settling'
+                close_after_release = bool(
+                    arm_sequence is not None and arm_sequence.phase == 'right_place'
+                    and arm_sequence.release_retreat_enabled and transport_grip.release_completed
+                    and (transport_grip.closes_from_model or arm_sequence.allows_empty_close)
+                    and arm_sequence.retreat_is_clear(actual, limiter.position))
+                model_close_target=model_desired[transport_grip.indices]
+                if close_after_release and transport_grip.closes_from_model and transport_grip.phase=='released_hold':
+                    # 异步刷新下每个新块近端常重复当前开口，远端才给出闭爪目标；
+                    # 取连续预测确认的闭爪意图并在进入空爪闭合时锁存。
+                    model_close_target=transport_grip.model_empty_goal(actions)
+                transport_event=transport_grip.update(now=now_mono,command=limiter.position,
+                    # 释放意图取新块首个预测步；观测到首步的插值每次会从实测
+                    # 夹持负载重新起步，不能用它反复清空持续释放的确认计时。
+                    feedback=feedback,model=actions[0],sequence=sequence,allow_release=release_allowed,
+                    allow_acquisition_hold=arm_sequence is None or arm_sequence.phase=='right_lift',
+                    hold_after_release=arm_sequence is not None and arm_sequence.phase in ('right_place','left_settle'),
+                    close_after_release=close_after_release,
+                    allow_contact=not progress or arm_sequence.phase!='right_lift' or grasp_approach_gate.released,
+                    model_close_target=model_close_target)
+                if transport_event=='locked' and (was_settling or (progress and grasp_approach_gate.hold_at is not None)):
+                    joints=np.arange(7,13)
+                    curve=resume_arm(transport_grip,command_anchor_time,key=('transport_joints',1),indices=joints)
+                    resumed=curve.apply(effective_motion(model_desired),now_mono)
+                    desired=desired.copy();desired[joints]=resumed[joints]
+                if transport_event=='locked' and isinstance(support_hold,GoalSupportArmHold):
+                    support_hold.reset_for_transport(now_mono)
+                if transport_event in ('locked','released_held','empty_close_started','empty_closed') and transition is not None and transition.offset is not None:
+                    transition.offset[transport_grip.indices]=0.
+                    transition.velocity_offset[transport_grip.indices]=0.
+                if transport_event=='release_committed' and support_hold is not None:
+                    if support_hold.release_for_transport(now_mono)=='released':
+                        curve=resume_arm(support_hold,command_anchor_time)
+                        resumed=curve.apply(effective_motion(model_desired),now_mono)
+                        desired=desired.copy();desired[support_hold.hold_indices]=resumed[support_hold.hold_indices]
+                        transition_weight=max(transition_weight,curve.weight(now_mono))
+                        if gripper_control.contact is not None:
+                            gripper_control.contact.disabled.discard(support_hold.arm)
+                if transport_event in ('released','release_hold_resumed'):
+                    curve=resume_arm(transport_grip,command_anchor_time,key=('transport_grip',transport_grip.arm))
+                    resumed=curve.apply(effective_motion(model_desired),now_mono)
+                    desired=desired.copy();desired[transport_grip.indices]=resumed[transport_grip.indices]
+                    transition_weight=max(transition_weight,curve.weight(now_mono))
+                if grasp_record is not None:
+                    grasp_record['transport_grip']=transport_grip.record()
+                    if support_hold is not None:grasp_record['support_hold']=support_hold.record()
+            if arm_sequence is not None:
+                event=arm_sequence.update(now=now_mono,actual=actual,command=limiter.position,
+                    model=actions[-1],sequence=sequence,banana_phase=grasp_flow.phase,
+                    transport_active=transport_grip.blocks_handoff,handoff_model=actions[5],
+                    transport_confirmed=transport_grip.confirmed,transport_released=transport_grip.release_completed,
+                    transport_empty_closed=transport_grip.empty_closed,
+                    right_end_pose=arms[1].get_end_pose() if arm_sequence.release_retreat_enabled and arm_sequence.phase == 'right_place' else None)
+                if event=='handoff':
+                    # 交接时从上一条实际下发指令、零保持速度重新接入，避免模型噪声跳变。
+                    begin_transition(command_anchor_time)
+                    desired=effective_motion(model_desired)
+                    if transition is not None:desired=transition.apply(desired,now_mono)
+                desired=arm_sequence.guide(desired,limiter.position,control_dt)
+                grasp_record['arm_sequence']=arm_sequence.record()
             desired=effective_motion(desired)
+            if isinstance(support_hold,GoalSupportArmHold) and support_hold.phase=='reaching':
+                guided=support_goal_transition.apply(support_hold.target,now_mono)
+                desired=desired.copy();desired[support_hold.joints]=guided[support_hold.joints]
+            if arm_sequence is not None:
+                desired=arm_sequence.guard_retreat(desired,limiter.position)
+            if progress:
+                desired,guarded_arm=progress.guard_start(desired,limiter.position,actual,
+                    arm_sequence.phase,grasp_flow.phase,transport_grip.phase)
+                grasp_record['progress']=progress.record
+            if grasp_approach_gate is not None:
+                gate_active=(arm_sequence.phase=='right_lift' and transport_grip is not None
+                             and transport_grip.phase in ('await_open','await_contact'))
+                was_approach_hold=grasp_approach_gate.hold_at is not None
+                if not grasp_approach_gate.update(now=now_mono,actual=actual,command=limiter.position,
+                        desired=desired,active=gate_active,model=actions[0] if elapsed<.1 else model_desired,
+                        actions=actions,elapsed=elapsed,sequence=sequence):
+                    desired=desired.copy()
+                    desired[transport_grip.pos]=limiter.position[transport_grip.pos]
+                    if progress:
+                        desired[transport_grip.effort]=limiter.position[transport_grip.effort]
+                        guarded_arm=transport_grip.arm
+                else:
+                    desired=grasp_approach_gate.limit_opening(desired)
+                if grasp_approach_gate.hold_at is not None:
+                    desired=desired.copy()
+                    desired[7:13]=limiter.position[7:13]
+                elif gate_active and was_approach_hold and transition is not None:
+                    # 模型撤回夹取意图时，从最后保持位置平滑恢复关节，夹爪仍遵从本周期门禁。
+                    joints=np.arange(7,13)
+                    curve=resume_arm(transport_grip,command_anchor_time,key=('transport_joints',1),indices=joints)
+                    desired=desired.copy()
+                    desired[joints]=curve.apply(effective_motion(model_desired),now_mono)[joints]
+                if grasp_record is not None:
+                    grasp_record['right_approach_gate']=grasp_approach_gate.record()
             if stage_hold is not None and grasp_record is not None:
                 grasp_record.update(idle_arm_side=stage_hold.side,idle_arm_held=stage_hold.active)
             if return_hold is not None and grasp_record is not None:
@@ -432,9 +654,25 @@ def main():
             # 回撤后的保持只锁定已下发的六关节位置，不覆盖夹爪动作或力矩。
             if return_hold is not None and return_hold.active:
                 applied=return_hold.apply(applied);limiter.position[:]=applied
+            if arm_sequence is not None:
+                # 固定的是上一条已经通过同一限幅器的指令；模型、插值和抓取逻辑均不能改写。
+                applied=arm_sequence.apply(applied);limiter.position[:]=applied
+            if transport_grip is not None and transport_grip.active:
+                # 复写已经下发的锁存目标；接触验证期包含右臂关节，夹稳后只保持夹爪。
+                applied=transport_grip.apply(applied);limiter.position[:]=applied
+            if (arm_sequence is not None and arm_sequence.phase == 'right_place'
+                    and transport_grip.closes_from_model
+                    and transport_grip.phase in ('empty_closing', 'empty_closed')
+                    and not arm_sequence.retreat_is_clear(actual, applied)):
+                if not progress or not arm_sequence.retreat_is_clear(actual,previous_command):
+                    raise Refused('放盒后本周期右臂指令退出距离不足，停止空爪闭合与交接')
+                # 分轴限速后的候选可落回边界内。仅在实际和上一条指令仍达标时保留原关节位置。
+                applied[7:13]=previous_command[7:13]
+                limiter.position[:]=applied
+                grasp_record['progress']['retreat_command_held']=True
             last_command_velocity=(applied-previous_command)/max(.001,dt)
             timing.mark('can_send')
-            gripper_commands=command(applied,min(.04,max(.001,dt)))
+            gripper_commands=command(applied,min(.04,max(.001,dt)),guarded_arm)
             timing.mark('progress_publish')
             if grasp_flow is not None:
                 grasp_record['command_can_mm']=gripper_commands[grasp_flow.arm]['position_m']*1000
@@ -458,6 +696,9 @@ def main():
             if grasp_flow is not None:
                 trajectory[-1]['grasp_flow']=grasp_record
             journal.append(trajectory[-1])
+            if arm_sequence is not None and arm_sequence.phase=='returned':
+                result['stop_reason']='双臂实测进入示教末段回位区域并稳定；任务结果仍需现场确认'
+                break
             timing.mark('feedback_pump')
             pump(max(.001,.02-(time.monotonic()-now_mono)))
         timing.end_cycle();timing.mark('final_feedback')
@@ -465,6 +706,26 @@ def main():
             raise Refused('本次时长结束时仍在等待稳定夹持或新推理，未完成抓取放行')
         if grasp_flow is not None and grasp_flow.phase=='releasing':
             raise Refused('本次时长结束时夹爪释放执行窗口尚未结束，不继续发送动作')
+        if transport_grip is not None and transport_grip.phase=='releasing':
+            raise Refused('本次时长结束时右夹爪释放窗口尚未完成，不继续发送动作')
+        if transport_grip is not None and transport_grip.phase == 'empty_closing':
+            raise Refused('本次时长结束时右爪空爪闭合尚未实测确认，尚未放行交接')
+        if transport_grip is not None and (transport_grip.phase=='release_finishing'
+                or transport_grip.phase=='released_hold' and not transport_grip.release_completed):
+            raise Refused('本次时长结束时右爪仍在实测释放确认中，尚未放行交接')
+        if transport_grip is not None and transport_grip.phase=='settling':
+            raise Refused('本次时长结束时右爪尚在接触验证中，未确认夹稳')
+        if arm_sequence is not None and arm_sequence.pending_handoff_at is not None:
+            if arm_sequence.phase=='left_settle':
+                raise Refused('本次时长结束时回落交接仍在保持确认中，尚未放行右臂')
+            if arm_sequence.phase=='right_final':
+                raise Refused('本次时长结束时末段停留仍在保持确认中，尚未确认收尾')
+            if arm_sequence.phase=='right_place':
+                raise Refused('本次时长结束时放盒交接仍在保持确认中，尚未放行左臂')
+            raise Refused('本次时长结束时托盖交接仍在保持确认中，尚未放行右臂')
+        if (isinstance(support_hold,GoalSupportArmHold) and transport_grip.active
+                and support_hold.phase in ('idle','reaching')):
+            raise Refused('本次时长结束时右臂尚未到位并进入静止保持')
         # 计时结束后只读取反馈，不再发送新的运动目标。
         pump(.2);sample_actual()
         result.update(status='timed_limited_execution_completed',passed=True,duration_seconds=args.duration_seconds,
@@ -509,6 +770,19 @@ def main():
                     (np.max(abs(np.asarray(row['applied'])[7:13]-right_hold[:6])) for row in trajectory),default=0)))}
         if stage_hold is not None:result['arm_stage_hold']=stage_hold.record()
         if return_hold is not None:result['post_release_arm_hold']=return_hold.record()
+        if transport_grip is not None:
+            result['transport_grip_final']=transport_grip.record()
+        if arm_sequence is not None:
+            result['arm_sequence_final']=arm_sequence.record()
+            result['sequence_completed']=arm_sequence.phase=='returned'
+            if progress:result['progress_final']=progress.record
+        if support_hold is not None:
+            result['support_hold_final']=support_hold.record()
+            if trajectory:
+                result['support_hold']['max_commanded_joint_delta_deg']=float(np.rad2deg(max(
+                    (np.max(abs(np.asarray(row['applied'])[support_hold.joints]-support_hold.target[support_hold.joints]))
+                     for row in trajectory
+                     if ((row.get('grasp_flow') or {}).get('support_hold') or {}).get('active')),default=0)))
         result['accepted_chunks']=accepted_chunks
         if grasp_flow is not None:
             result['grasp_flow_final_phase']=grasp_flow.phase
@@ -547,7 +821,8 @@ def main():
         # 先落结论，再写大体积轨迹；即使轨迹写入被中断也能保留停止原因。
         atomic(output/'result.json',result)
         (output/'trajectory.json').write_text(json.dumps(trajectory,ensure_ascii=False,indent=2)+'\n')
-        print(json.dumps({'result_path':str(output/'result.json'),**result},ensure_ascii=False),flush=True)
+        print(json.dumps({'result_path':str(output/'result.json'),**result},ensure_ascii=False,default=json_scalar),flush=True)
+        if gc_was_enabled:gc.enable()
     return 0 if result.get('passed') else 1
 
 

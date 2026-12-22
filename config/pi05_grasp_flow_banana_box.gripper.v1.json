@@ -1,0 +1,228 @@
+{
+  "schema_version": "piper_grasp_flow/1",
+  "reviewed": true,
+  "require_site_verification": true,
+  "task_phase": "banana_first_pick_and_place",
+  "side": "left",
+  "hold_inactive_arm_until_released": true,
+  "release_mode": "air_drop_into_box",
+  "release_gate": "model_intent",
+  "contact_profile_sha256": "2d4dcb48dbfdc540952773b7d62f04f410c35c04ff7f4ede521d02315c8a92ce",
+  "acquire_gate": "closing_intent",
+  "retain_latched_effort_on_model_overshoot": true,
+  "closing_intent_travel_mm": 5.0,
+  "closing_intent_confirm_seconds": 0.1,
+  "stable_seconds": 0.5,
+  "stable_opening_span_mm": 0.2,
+  "acquire_timeout_seconds": 20.0,
+  "resume_timeout_seconds": 1.5,
+  "release_confirm_seconds": 0.1,
+  "release_commit_seconds": 0.3,
+  "说明": "首次香蕉抓放保留实测标定；右臂搬盒到位后保持，左臂跟随模型抬盖。进入托盖区域、右臂已有持续接续意图且左臂没有大幅剩余动作后，先锁存左臂上一条安全指令，待实测稳定及新意图确认后放行右臂放盒；之后左臂回落、右臂后续动作，末段才允许双臂回位。锁存不强制移动到示教点，不扩大限位或夹持力。右爪小开口强接触预确认后，先暂停右臂及夹爪指令并验证，仍需原0.4秒/0.4mm正式夹稳条件才放行搬运，预确认失败不自动开爪或增加力矩。 放盒后确认实测释放且工具轴线段退出100 mm后，右爪按模型位置和力矩闭合，速度限额50 mm/s，驱动力矩限额0.2 N·m。左臂接续仍需通过空爪闭合实测、右臂停留与跟随及左臂接续意图确认。该局部退出代理不识别盒体碰撞或视觉任务完成。 按用户要求，搬运夹持期间实测开口收窄但仍有原0.15N·m以上闭合负载、开口未进入空闭合区时，保持原夹持指令并直接继续动作流；不暂停复核、不等待额外模型输出。持续失载、空闭合及相对已接触最小开口增大超过原2mm的保护保留。 盒壁首次夹持要求实测开口不超过12 mm，右臂接近未稳定前暂缓夹爪闭合；香蕉接触预紧速度上限2.0 mm/s，闭合终点按可达负载锁存。首次空闭合端抑制抖动，监测双爪位移进展，左爪实测释放后再交接。右爪先验证预张开，再检查接近稳定；放盒后仅在模型明确预测空闭合时启动。",
+  "site_id": "banana_actual_20261207",
+  "site_verification": {
+    "path": "/home/mips/piper_ros/.offline/grasp_setup_20261207_v1/gripper_release_verification.json",
+    "sha256": "952f5e4c04def42cce89164f0702cb63d7959695ef6148c1c66c28380a7d7d0d"
+  },
+  "acquire_motion_mode": "parallel_guarded",
+  "parallel_motion": {
+    "contact_confirm_seconds": 0.1,
+    "contact_opening_span_mm": 0.2,
+    "max_unverified_lift_mm": 0.5,
+    "brake_distance_mm": 5.0,
+    "joint_acceleration_deg_s2": 180.0,
+    "kinematics_evidence": {
+      "path": ".offline/grasp_parallel_update_20261208_v1/kinematics_review.json",
+      "sha256": "e4a9bde67cbc209c2c55dbb8f099e999c111631285d4309caaddae6b6d8b7be4"
+    }
+  },
+  "progress_control": {
+    "preopen_mm": 50.0,
+    "no_progress_seconds": 10.0,
+    "trim_speed_mm_s": 0.10,
+    "unload_timeout_seconds": 1.5
+  },
+  "transport_grip": {
+    "schema_version": "piper_transport_grip/1",
+    "enabled": true,
+    "side": "right",
+    "arm_opening_mm": 5.0,
+    "closing_travel_mm": 3.0,
+    "min_contact_opening_mm": 2.0,
+    "contact_effort_nm": 0.15,
+    "stable_seconds": 0.4,
+    "stable_opening_span_mm": 0.4,
+    "closing_command_margin_mm": 0.3,
+    "release_opening_delta_mm": 5.0,
+    "release_effort_nm": 0.04,
+    "release_confirm_seconds": 0.5,
+    "release_min_chunks": 4,
+    "release_commit_seconds": 0.3,
+    "min_hold_seconds": 1.0,
+    "max_hold_seconds": 120.0,
+    "slip_opening_delta_mm": 2.0,
+    "slip_confirm_seconds": 0.3,
+    "acquisition_hold": {
+      "schema_version": "piper_grip_acquisition_hold/1",
+      "enabled": true,
+      "confirm_seconds": 0.04,
+      "min_source_samples": 3,
+      "effort_nm": 0.3,
+      "max_opening_mm": 12.0,
+      "opening_span_mm": 0.8,
+      "min_closing_gap_mm": 0.3,
+      "max_closing_gap_mm": 2.0,
+      "settle_timeout_seconds": 1.5
+    },
+    "post_release_hold": {
+      "schema_version": "piper_post_release_hold/1",
+      "enabled": true,
+      "unload_timeout_seconds": 1.5,
+      "empty_close": {
+        "schema_version": "piper_empty_close/1",
+        "enabled": true,
+        "target_source": "model",
+        "opening_mm": 0.8,
+        "speed_mm_s": 50.0,
+        "effort_cap_nm": 0.2,
+        "timeout_seconds": 3.0
+      }
+    },
+    "contraction_mode": "load_supported",
+    "max_contact_opening_mm": 12.0
+  },
+  "arm_sequence": {
+    "schema_version": "piper_arm_sequence/2",
+    "enabled": true,
+    "references": {
+      "path": "config/pi05_bimanual_phase_refs.20261217_v2.json",
+      "sha256": "f2503ebce6a2d8a002bc367fb04abfeba79270eb539656156b2364aba666ff1c"
+    },
+    "capture_max_deg": 25.0,
+    "capture_rms_deg": 12.0,
+    "capture_speed_deg_s": 35.0,
+    "arrival_error_deg": [
+      2.0,
+      2.0,
+      2.0,
+      2.0,
+      4.5,
+      2.0
+    ],
+    "arrival_span_deg": 1.0,
+    "arrival_confirm_seconds": 0.4,
+    "minimum_phase_seconds": 0.6,
+    "guide_velocity_deg_s": 20.0,
+    "guide_acceleration_deg_s2": 60.0,
+    "reach_timeout_seconds": 10.0,
+    "phase_timeout_seconds": 60.0,
+    "max_reference_projection_deg": 7.0,
+    "return_progress_deg": 15.0,
+    "return_alignment": 0.75,
+    "return_confirm_seconds": 0.5,
+    "return_min_chunks": 4,
+    "held_drift_deg": 3.0,
+    "held_drift_confirm_seconds": 0.3,
+    "handoff_region_deg": [
+      5.0,
+      5.0,
+      5.0,
+      5.0,
+      5.0,
+      6.0
+    ],
+    "handoff_intent_deg": 8.0,
+    "handoff_remaining_deg": 8.0,
+    "handoff_confirm_seconds": 0.5,
+    "handoff_span_deg": 3.0,
+    "handoff_direction_cosine": 0.7,
+    "handoff_min_chunks": 3,
+    "lid_handoff_settle": {
+      "schema_version": "piper_lid_handoff_settle/1",
+      "enabled": true,
+      "entry_region_deg": [
+        8.0,
+        8.0,
+        8.0,
+        8.0,
+        8.0,
+        8.0
+      ],
+      "next_arm_intent_source": "chunk_end",
+      "entry_confirm_seconds": 0.1,
+      "entry_min_chunks": 2,
+      "entry_span_deg": 3.0,
+      "settle_seconds": 0.5,
+      "settle_span_deg": 2.0,
+      "exit_margin_deg": 1.5,
+      "max_wait_seconds": 3.0
+    },
+    "place_handoff_settle": {
+      "schema_version": "piper_place_handoff_settle/1",
+      "enabled": true,
+      "verify_tracking_after_hold": true,
+      "next_arm_intent_source": "chunk_end",
+      "entry_region_deg": [
+        8.0,
+        8.0,
+        8.0,
+        8.0,
+        8.0,
+        8.0
+      ],
+      "entry_confirm_seconds": 0.1,
+      "entry_min_chunks": 2,
+      "entry_span_deg": 3.0,
+      "settle_seconds": 0.5,
+      "settle_span_deg": 2.0,
+      "exit_margin_deg": 1.0,
+      "max_wait_seconds": 3.0,
+      "entry_mode": "released_retreat",
+      "release_retreat_mm": 100.0,
+      "kinematics_evidence": {
+        "path": ".offline/grasp_parallel_update_20261208_v1/kinematics_review.json",
+        "sha256": "e4a9bde67cbc209c2c55dbb8f099e999c111631285d4309caaddae6b6d8b7be4"
+      }
+    },
+    "post_handoff_settle": {
+      "schema_version": "piper_post_handoff_settle/1",
+      "enabled": true,
+      "next_arm_intent_source": "chunk_end",
+      "entry_region_deg": [
+        8.0,
+        8.0,
+        8.0,
+        8.0,
+        8.0,
+        8.0
+      ],
+      "entry_confirm_seconds": 0.1,
+      "entry_min_chunks": 2,
+      "entry_span_deg": 3.0,
+      "settle_seconds": 0.5,
+      "settle_span_deg": 2.0,
+      "exit_margin_deg": 1.0,
+      "max_wait_seconds": 3.0
+    },
+    "final_handoff_settle": {
+      "schema_version": "piper_final_handoff_settle/1",
+      "enabled": true,
+      "entry_region_deg": [
+        8.0,
+        8.0,
+        8.0,
+        8.0,
+        8.0,
+        8.0
+      ],
+      "entry_confirm_seconds": 0.1,
+      "entry_min_chunks": 2,
+      "entry_span_deg": 3.0,
+      "settle_seconds": 0.5,
+      "settle_span_deg": 2.0,
+      "exit_margin_deg": 1.0,
+      "max_wait_seconds": 3.0
+    }
+  },
+  "acquire_speed_mm_s": 2.0
+}

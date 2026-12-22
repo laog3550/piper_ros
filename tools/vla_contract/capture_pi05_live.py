@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'tools/episode_recorder'))
 from camera_sync import causal_rgb_candidates
 from camera_source_profile import info_dict,check_info
+from camera_stream_health import CameraStreamHealth
 from pi05_chunk_guard import model_state_from_can_feedback,GRIPPER_COORDINATE_SCHEMA
 
 PROMPT = '先用单臂抓起香蕉并放入盒中，再双臂翻过盒盖并扣上盒盖，最后双臂回位'
@@ -114,6 +115,33 @@ def advance_stream_deadline(previous,now,period):
     return deadline
 
 
+def select_synchronized_input(buffers, efforts, now, control_mode):
+    """选取同一因果时间窗，并立即保存与0x2A8源时间戳严格匹配的力矩。"""
+    if any(not buffers[key] for key in (*ROLES, 'left', 'right')):
+        return None
+    indexes = {role:[value[0] for value in buffers[role]] for role in ROLES}
+    for reference, indices, rgb_stamps in causal_rgb_candidates(indexes, ROLES, now, AGE_NS):
+        chosen = {role:buffers[role][indices[role]] for role in ROLES}
+        all_times = list(rgb_stamps.values())
+        for arm in ('left', 'right'):
+            index = bisect_right([value[0] for value in buffers[arm]], reference) - 1
+            if index < 0:
+                break
+            chosen[arm] = buffers[arm][index]
+            all_times.extend(chosen[arm][2]['source_can_stamps_ns'])
+        else:
+            aligned_efforts = None
+            if control_mode == 'position_effort':
+                try:
+                    aligned_efforts = np.asarray([efforts[arm][chosen[arm][2]['source_can_stamps_ns'][3]]
+                                                  for arm in ('left', 'right')], np.float32)
+                except KeyError:
+                    continue
+            if max(all_times)-min(all_times) <= SKEW_NS and 0 <= now-min(all_times) <= AGE_NS:
+                return reference, chosen, all_times, aligned_efforts
+    return None
+
+
 def main():
     import rclpy
     from rclpy.node import Node
@@ -126,14 +154,35 @@ def main():
     parser.add_argument('--stream-period-ms',type=float,default=100)
     parser.add_argument('--control-mode',choices=('position','position_effort'),default='position')
     parser.add_argument('--camera-source-profile',type=Path,default=DEFAULT_CAMERA_PROFILE)
+    parser.add_argument('--first-frame-timeout-s',type=float,default=8.,
+                        help='角色启动后等待 RGB 首帧的上限；超时只报告并退出，不重启相机')
+    parser.add_argument('--stream-stall-timeout-s',type=float,default=2.,
+                        help='RGB 已有帧后允许的最大接收间隔')
+    parser.add_argument('--info-stall-timeout-s',type=float,default=2.,
+                        help='CameraInfo 已有帧后允许的最大接收间隔')
+    parser.add_argument('--min-fps-ratio',type=float,default=.5,
+                        help='实测帧率低于期望帧率的该比例时标记为降级')
     args = parser.parse_args()
     if not np.isfinite(args.stream_seconds) or args.stream_seconds<0 or not 50<=args.stream_period_ms<=1000:
         parser.error('持续采集须为非负有限秒数，采集周期为 50～1000 ms')
+    for name in ('first_frame_timeout_s','stream_stall_timeout_s','info_stall_timeout_s'):
+        value = getattr(args, name)
+        if not np.isfinite(value) or value<=0:
+            parser.error(f'{name} 必须为有限正数')
+    if not np.isfinite(args.min_fps_ratio) or not 0<args.min_fps_ratio<=1:
+        parser.error('min_fps_ratio 必须位于 0～1')
     output = args.output_dir.resolve()
     if not output.is_relative_to(ROOT) or 'tjp' in str(output):
         raise ValueError('输出必须位于 piper_ros 内')
     output.mkdir(parents=True,exist_ok=False)
     profile = local_profile(args.camera_source_profile)
+    expected_fps = profile.get('rgb_spec',{}).get('fps_by_role',
+        {'top':30,'left_wrist':15,'right_wrist':15})
+    health = CameraStreamHealth(ROLES,expected_fps,
+        first_frame_timeout_s=args.first_frame_timeout_s,
+        stall_timeout_s=args.stream_stall_timeout_s,
+        info_stall_timeout_s=args.info_stall_timeout_s,
+        min_fps_ratio=args.min_fps_ratio)
     buffers = {key:deque(maxlen=20 if key in ROLES else 100) for key in (*ROLES,'left','right')}
     efforts={arm:dict() for arm in ('left','right')}
     infos = {}
@@ -141,25 +190,40 @@ def main():
     rclpy.init()
     node = Node('pi05_real_live_capture',enable_rosout=False,start_parameter_services=False)
     subscriptions = []
-    def verify_publishers(attempts=20,delay=.05):
-        """启动发现可能短暂不完整；重试到每路恰好一个固定发布者，失败时报告实际身份。"""
+    def verify_publishers(timeout=4.,delay=.05):
+        """启动发现可能短暂不完整；在超时窗口内重试到每路恰好一个固定发布者并通过来源 GID 复核。
+        现场实测全新 DDS 参与者解析节点名或端点 GID 可能延迟数秒；等待期间继续自旋节点，
+        避免周期复核时停止采集回调。失败时报告最后一次实际身份。"""
         expected={role:profile['cameras'][role]['node'] for role in ROLES}
-        seen={}
-        for _ in range(attempts):
+        deadline=time.monotonic()+timeout
+        seen={};runtime_error=None;runtime_diff=''
+        while True:
             seen={role:[e.node_namespace.rstrip('/')+'/'+e.node_name
                        for e in node.get_publishers_info_by_topic(profile['cameras'][role]['rgb_topic'])]
                   for role in ROLES}
             if all(seen[role]==[expected[role]] for role in ROLES):
-                if '_runtime_publishers' in profile:
-                    actual={}
-                    for camera in profile['cameras'].values():
-                        for key in ('rgb_topic','info_topic'):
-                            actual[camera[key]]=[{'node_name':e.node_name,'node_namespace':e.node_namespace,
-                                'gid':bytes(e.endpoint_gid).hex()}
-                                for e in node.get_publishers_info_by_topic(camera[key])]
-                    check_runtime_publishers(profile,actual)
-                return expected
-            time.sleep(delay)
+                if '_runtime_publishers' not in profile:return expected
+                actual={}
+                for camera in profile['cameras'].values():
+                    for key in ('rgb_topic','info_topic'):
+                        actual[camera[key]]=[{'node_name':e.node_name,'node_namespace':e.node_namespace,
+                            'gid':bytes(e.endpoint_gid).hex()}
+                            for e in node.get_publishers_info_by_topic(camera[key])]
+                try:check_runtime_publishers(profile,actual)
+                except ValueError as error:
+                    runtime_error=error
+                    runtime_diff='；'.join(
+                        topic+': expected='+json.dumps(profile['_runtime_publishers'].get(topic),ensure_ascii=False)
+                        +' actual='+json.dumps(actual.get(topic),ensure_ascii=False)
+                        for topic in sorted(set(profile['_runtime_publishers'])|set(actual))
+                        if profile['_runtime_publishers'].get(topic)!=actual.get(topic))[:1500]
+                else:return expected
+            else:
+                runtime_error=None;runtime_diff=''
+            if time.monotonic()>=deadline:break
+            rclpy.spin_once(node,timeout_sec=delay)
+        if runtime_error is not None:
+            raise ValueError(str(runtime_error)+('：'+runtime_diff if runtime_diff else ''))
         raise ValueError('RGB 发布者身份不符：每路需要恰好一个固定节点，实际 '+json.dumps(seen,ensure_ascii=False))
     def image_callback(role,msg):
         received[role]+=1
@@ -174,6 +238,7 @@ def main():
             image = np.ndarray((480,640,3),np.uint8,buffer=bytes(msg.data),strides=(msg.step,3,1)).copy()
             if buffers[role] and ts<=buffers[role][-1][0]:
                 return
+            health.observe(role,'image',header_ns=ts,received_monotonic=time.monotonic())
             buffers[role].append((ts,image,{'header_timestamp_ns':ts,'topic':profile['cameras'][role]['rgb_topic'],'frame_id':msg.header.frame_id}))
         except ValueError as exc:
             rejected[f'{role}:{exc}']+=1
@@ -215,6 +280,7 @@ def main():
             actual = info_dict(msg)
             check_info(profile,role,actual)
             if 0<=time.time_ns()-actual['header_stamp_ns']<=1_000_000_000:
+                health.observe(role,'info',header_ns=actual['header_stamp_ns'],received_monotonic=time.monotonic())
                 infos[role] = actual
         except ValueError as exc:
             rejected[f'{role}_info:{exc}']+=1
@@ -240,42 +306,32 @@ def main():
                 rclpy.spin_once(node,timeout_sec=0.005)
                 if time.monotonic()>=diagnostic_at:
                     diagnostic=input_status(buffers,infos,received,rejected)
+                    stream_health=health.snapshot()
+                    diagnostic.update(stream_health=stream_health,
+                        stream_fatal_roles=stream_health['fatal_roles'],
+                        stream_message=stream_health['message'])
                     temporary=output/'input_status.tmp.json'
                     temporary.write_text(json.dumps(diagnostic,ensure_ascii=False,indent=2)+'\n')
                     temporary.replace(output/'input_status.json')
                     diagnostic_at=time.monotonic()+.5
+                    if stream_health['fatal_roles']:
+                        raise RuntimeError('相机停流：'+stream_health['message'])
                 if any(not buffers[key] for key in buffers) or len(infos)!=3:
                     continue
-                now = time.time_ns()
-                indexes = {r:[v[0] for v in buffers[r]] for r in ROLES}
-                for reference,indices,rgb_stamps in causal_rgb_candidates(indexes,ROLES,now,AGE_NS):
-                    chosen = {r:buffers[r][indices[r]] for r in ROLES}
-                    all_times = list(rgb_stamps.values())
-                    for arm in ('left','right'):
-                        index = bisect_right([v[0] for v in buffers[arm]],reference)-1
-                        if index<0:
-                            break
-                        chosen[arm] = buffers[arm][index]
-                        all_times.extend(chosen[arm][2]['source_can_stamps_ns'])
-                    else:
-                        if args.control_mode=='position_effort' and any(
-                                chosen[a][2]['source_can_stamps_ns'][3] not in efforts[a] for a in ('left','right')):
-                            continue
-                        if max(all_times)-min(all_times)<=SKEW_NS and 0<=now-min(all_times)<=AGE_NS:
-                            selected = reference,chosen,all_times
-                            break
+                if publishers is None or time.time_ns()-publisher_check_at>=5_000_000_000:
+                    publishers=verify_publishers()
+                    publisher_check_at=time.time_ns()
+                    # 身份核对会spin回调并淘汰旧缓存；核对后必须重新选择新鲜输入。
+                    continue
+                selected = select_synchronized_input(buffers,efforts,time.time_ns(),args.control_mode)
                 if selected:
                     break
             if not selected:
                 raise RuntimeError('未收到新鲜同步输入：'+json.dumps(input_status(buffers,infos,received,rejected),ensure_ascii=False))
-            if publishers is None or time.time_ns()-publisher_check_at>=5_000_000_000:
-                publishers=verify_publishers()
-                publisher_check_at=time.time_ns()
-            reference,chosen,all_times = selected
+            reference,chosen,all_times,aligned_efforts = selected
             state = np.concatenate([chosen[arm][1] for arm in ('left','right')])
             if args.control_mode=='position_effort':
-                state=np.concatenate([state,np.asarray([efforts[a][chosen[a][2]['source_can_stamps_ns'][3]]
-                                                       for a in ('left','right')],np.float32)])
+                state=np.concatenate([state,aligned_efforts])
             can_state=state.copy()
             state=model_state_from_can_feedback(can_state).astype(np.float32)
             saved = time.time_ns()
@@ -298,6 +354,7 @@ def main():
                       'reference_monotonic_ns':reference_monotonic_ns,'captured_monotonic_ns':captured_monotonic_ns,
                       'oldest_source_monotonic_ns':oldest_source_monotonic_ns,
                       'sources':{r:v[2] for r,v in chosen.items()},'camera_info':infos,
+                      'stream_health':health.snapshot(),
                       'oldest_source_timestamp_ns':min(all_times),'source_skew_ms':(max(all_times)-min(all_times))/1e6,
                       'oldest_source_age_ms':(saved-min(all_times))/1e6,'state':state.tolist(),'publishers':publishers,
                       'verification_scope':'仓库内固定相机参数及在线发布者核对；未读取仓库外历史验收记录',

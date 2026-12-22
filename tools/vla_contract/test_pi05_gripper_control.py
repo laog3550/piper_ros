@@ -59,6 +59,18 @@ class GripperControlTests(unittest.TestCase):
             payload, _ = control.command(0, index)
             self.assertEqual(int.from_bytes(payload[4:6], 'big'), expected)
 
+    def test_temporary_empty_close_cap_tightens_actual_payload_and_frozen_output(self):
+        for freeze in (False,True):
+            control=MeasuredEffortControl([1.,1.],[-1,-1])
+            payload,record=control.command(.01,1,target_effort_nm=-.04,actual_effort_nm=-.05,
+                actual_position_m=.0111,status=64,now=1.,freeze=freeze,effort_cap_nm=.2006)
+            self.assertEqual(int.from_bytes(payload[4:6],'big'),200)
+            self.assertEqual(control.outputs[1],.2)
+            self.assertEqual(record['temporary_effort_cap_nm'],.2)
+            for invalid in [1.1,-.1,float('nan')]:
+                with self.assertRaises(ValueError):control.command(.01,1,target_effort_nm=-.04,
+                    actual_effort_nm=-.05,actual_position_m=.0111,status=64,now=1.02,effort_cap_nm=invalid)
+
     def test_measured_default_one_nm_reaches_payload_and_child_arguments(self):
         control = self.parse('--gripper-feedback-control', '--gripper-closing-sign', '-1', '-1')
         self.assertEqual(control.metadata()['effort_nm'], [1., 1.])

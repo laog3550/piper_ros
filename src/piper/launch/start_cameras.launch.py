@@ -54,6 +54,9 @@ def _start_cameras(context):
     if depth_text not in ('true', 'false'):
         raise RuntimeError('enable_depth 只能为 true 或 false')
     enable_depth = depth_text == 'true'
+    uvc_backend = LaunchConfiguration('orbbec_uvc_backend').perform(context).strip().lower()
+    if uvc_backend not in ('v4l2', 'libuvc'):
+        raise RuntimeError('orbbec_uvc_backend 只能为 v4l2 或 libuvc')
     top_lock_text = LaunchConfiguration('top_fps_lock').perform(context).strip().lower()
     if top_lock_text not in ('true', 'false'):
         raise RuntimeError('top_fps_lock 只能为 true 或 false')
@@ -94,6 +97,18 @@ def _start_cameras(context):
     if selection not in ('all',) + ROLES:
         raise RuntimeError('camera 必须为 all、left_wrist、right_wrist 或 top')
     selected = ROLES if selection == 'all' else (selection,)
+    orbbec_node = {'package': 'orbbec_camera', 'executable': 'orbbec_camera_node'}
+    orbbec_runtime = LaunchConfiguration('orbbec_runtime_prefix', default='').perform(context).strip()
+    if orbbec_runtime and any(role != 'top' for role in selected):
+        prefix = Path(orbbec_runtime).expanduser().resolve()
+        executable = prefix / 'lib/orbbec_camera/orbbec_camera_node'
+        if not executable.is_file() or not (prefix / 'lib/libOrbbecSDK.so.2').is_file():
+            raise RuntimeError('指定的 Orbbec 运行目录缺少驱动或 SDK：' + str(prefix))
+        environment = {
+            key: os.pathsep.join(part for part in (str(path), context.environment.get(key)) if part)
+            for key, path in (('AMENT_PREFIX_PATH', prefix), ('LD_LIBRARY_PATH', prefix / 'lib'))
+        }
+        orbbec_node = {'executable': str(executable), 'additional_env': environment}
     if fps_by_role['top'] == 10 and 'top' in selected:
         raise RuntimeError('D455 在 640x480 下没有 10 fps 档位；请设置 top_fps:=15/30/60 或只启动腕部相机')
     sync_profile = LaunchConfiguration('camera_sync').perform(context)
@@ -208,6 +223,8 @@ def _start_cameras(context):
             parameters = {
                 'camera_name': camera['camera_name'],
                 'serial_number': camera['serial'],
+                # 腕部通过内核 UVC 接口采集；恢复时仍须逐台确认出帧，不自动重试。
+                'uvc_backend': uvc_backend,
                 'color_width': 640,
                 'color_height': 480,
                 'color_fps': fps,
@@ -244,8 +261,7 @@ def _start_cameras(context):
                 if orbbec_sync_voltage >= 0:
                     parameters['sync_io_voltage_level'] = orbbec_sync_voltage
             camera_action = Node(
-                package='orbbec_camera',
-                executable='orbbec_camera_node',
+                **orbbec_node,
                 namespace=camera['camera_name'],
                 name=camera['camera_name'],
                 parameters=[parameters],
@@ -314,6 +330,14 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'd455_gain', default_value='32',
             description='D455 顶部彩色固定增益（0～128）。',
+        ),
+        DeclareLaunchArgument(
+            'orbbec_uvc_backend', default_value='v4l2',
+            description='腕部 UVC 后端；默认 v4l2，恢复时逐台启动并确认出帧，不自动重置 USB。',
+        ),
+        DeclareLaunchArgument(
+            'orbbec_runtime_prefix', default_value='',
+            description='腕部 Orbbec 驱动和 SDK 的可选独立安装目录；为空时使用当前 ROS 环境。',
         ),
         DeclareLaunchArgument(
             'orbbec_color_exposure', default_value='100',

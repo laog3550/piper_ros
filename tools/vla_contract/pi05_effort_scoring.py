@@ -11,12 +11,17 @@ def positions(predicted,target,state):
     if p.shape!=t.shape or p.shape[1:]!=(16,14) or s.shape!=(len(p),14):raise ValueError('位置评分形状错误')
     if not all(np.isfinite(x).all() for x in (p,t,s)):raise ValueError('位置预测或标签含非有限值')
     e=p-t;j=e[...,JOINTS];g=e[...,GRIPPERS]*1000
+    first_from_state=abs(p[:,0,JOINTS]-s[:,JOINTS])
     movement=np.sqrt(np.mean((t[...,JOINTS]-s[:,None,JOINTS])**2,axis=(1,2)))
     result={'samples':len(p),'joint_rmse_rad':float(np.sqrt(np.mean(j*j))),
         'joint_rmse_deg':float(np.rad2deg(np.sqrt(np.mean(j*j)))),
         'joint_mae_rad':float(np.mean(abs(j))),'joint_abs_error_p95_rad':float(np.percentile(abs(j),95)),
+        'joint_abs_error_p99_rad':float(np.percentile(abs(j),99)),
+        'joint_abs_error_max_rad':float(np.max(abs(j))),
         'gripper_mae_mm':float(np.mean(abs(g))),'gripper_rmse_mm':float(np.sqrt(np.mean(g*g))),
         'gripper_abs_error_p95_mm':float(np.percentile(abs(g),95)),
+        'gripper_abs_error_p99_mm':float(np.percentile(abs(g),99)),
+        'gripper_abs_error_max_mm':float(np.max(abs(g))),
         'first_action_joint_rmse_rad':float(np.sqrt(np.mean(j[:,0]**2))),
         'first_action_gripper_mae_mm':float(np.mean(abs(g[:,0]))),
         'left_joint_rmse_rad':float(np.sqrt(np.mean(e[...,:6]**2))),
@@ -29,7 +34,13 @@ def positions(predicted,target,state):
         'predicted_joint_step_p95_rad':float(np.percentile(abs(np.diff(p[...,JOINTS],axis=1)),95)),
         'target_joint_step_p95_rad':float(np.percentile(abs(np.diff(t[...,JOINTS],axis=1)),95)),
         'predicted_gripper_range_mm':[[float(p[...,i].min()*1000),float(p[...,i].max()*1000)] for i in GRIPPERS],
-        'first_from_state_joint_p95_rad':float(np.percentile(abs(p[:,0,JOINTS]-s[:,JOINTS]),95)),
+        'first_from_state_joint_p95_rad':float(np.percentile(first_from_state,95)),
+        'first_from_state_joint_p99_rad':float(np.percentile(first_from_state,99)),
+        'first_from_state_joint_p999_rad':float(np.percentile(first_from_state,99.9)),
+        'first_from_state_joint_max_rad':float(np.max(first_from_state)),
+        # These fixed thresholds describe outliers; they are not actuator limits.
+        'first_from_state_joint_gt_0_5rad_windows':int(np.any(first_from_state>.5,axis=1).sum()),
+        'first_from_state_joint_gt_1rad_windows':int(np.any(first_from_state>1.,axis=1).sum()),
         'target_first_from_state_joint_p95_rad':float(np.percentile(abs(t[:,0,JOINTS]-s[:,JOINTS]),95))}
     for name,selected in [('low_motion_quartile',movement<=np.quantile(movement,.25)),
                            ('high_motion_quartile',movement>=np.quantile(movement,.75))]:

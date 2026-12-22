@@ -27,5 +27,15 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(result['gripper_mae_mm'],0.)
         self.assertEqual(result['effort']['mae_nm'],0.)
         self.assertEqual(bootstrap_episode_difference([.1,.2],[.1,.2])['percentile_95_interval_nm'],[0.,0.])
+    def test_rare_first_action_jump_is_reported_despite_small_average(self):
+        target=np.zeros((100,16,16));state=np.zeros((100,16));prediction=target.copy()
+        prediction[48,0,12]=1.5
+        result=score(prediction,target,state,np.ones_like(target))
+        self.assertLess(result['joint_rmse_rad'],.02)
+        self.assertEqual(result['first_from_state_joint_p95_rad'],0.)
+        self.assertEqual(result['first_from_state_joint_max_rad'],1.5)
+        self.assertEqual(result['first_from_state_joint_gt_0_5rad_windows'],1)
+        self.assertEqual(result['first_from_state_joint_gt_1rad_windows'],1)
+        self.assertEqual(result['joint_abs_error_max_rad'],1.5)
 
 if __name__=='__main__':unittest.main()

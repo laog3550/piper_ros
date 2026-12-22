@@ -1,0 +1,1538 @@
+{
+  "schema_version": "piper_demonstration_arm_phases/1",
+  "scope": "原装置scene_01任务阶段与近场到位参考，不是几何标定或机械零位",
+  "training_split": "train",
+  "dataset": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1",
+  "conversion_manifest": {
+    "path": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/conversion_manifest.json",
+    "sha256": "f3e8bb852bed9d704ede311377bcf666042cecf329a2a3ed6e19100a884e63f6"
+  },
+  "episode_count": 14,
+  "references": {
+    "left_wait": [
+      {
+        "episode_id": "b7c9931e711a4ed89b96a2fd784dd51e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000146",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-000.parquet",
+        "data_file_sha256": "0ffff90afd9d042425812e4192dac4b297bb328f0b8a11627777a40b1a93ae1c",
+        "frame_range": [
+          124,
+          189
+        ],
+        "joint_pose_rad": [
+          -0.061016712337732315,
+          0.005410520825535059,
+          -0.4749564528465271,
+          -0.11698941886425018,
+          0.8372344374656677,
+          0.11323696374893188
+        ]
+      },
+      {
+        "episode_id": "c254a4f63eeb4b6fa673d76135f258db",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000150",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-001.parquet",
+        "data_file_sha256": "747c4666edb9c8ad9a551deba289f06a61dab0d5f07ec27cca1592007d7807ec",
+        "frame_range": [
+          124,
+          212
+        ],
+        "joint_pose_rad": [
+          -0.07044149190187454,
+          0.0033684854861348867,
+          -0.5279272198677063,
+          -0.12339477986097336,
+          1.008887529373169,
+          -0.014800392091274261
+        ]
+      },
+      {
+        "episode_id": "894b7cd257ae43998a9f323e5e086444",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000152",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-002.parquet",
+        "data_file_sha256": "f42fa444747ac941430b3d688ea7c58b805d1ab6d23b633efee017d0104a9039",
+        "frame_range": [
+          119,
+          183
+        ],
+        "joint_pose_rad": [
+          -0.09962339699268341,
+          0.00331612559966743,
+          -0.5278748273849487,
+          -0.1367989033460617,
+          0.9871058464050293,
+          0.09150761365890503
+        ]
+      },
+      {
+        "episode_id": "f1a804cee7ef47e4877fe59ff1e5261e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000153",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-003.parquet",
+        "data_file_sha256": "c890e929567c8c1ffc5642b70c700b1dbc0b832f793aeea0b8f9298825d4206d",
+        "frame_range": [
+          121,
+          183
+        ],
+        "joint_pose_rad": [
+          -0.12205087393522263,
+          0.004468042869120836,
+          -0.527141809463501,
+          -0.0279427208006382,
+          1.0249969959259033,
+          0.026110125705599785
+        ]
+      },
+      {
+        "episode_id": "c350ab91cbf9472ab10f09e0a1495f49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000154",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-004.parquet",
+        "data_file_sha256": "8766be4db815ac94859643a89c52a6f6ba3a38e49ec82b2c19d75027106b7d31",
+        "frame_range": [
+          113,
+          179
+        ],
+        "joint_pose_rad": [
+          -0.05996951460838318,
+          0.004764748737215996,
+          -0.5041208863258362,
+          -0.26506316661834717,
+          0.9142034649848938,
+          0.2710321843624115
+        ]
+      },
+      {
+        "episode_id": "23278c32218941678b52ab922aa00cad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000155",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-005.parquet",
+        "data_file_sha256": "3d68022533bbae59c09a61fdcb5136ef9adfb89858ffb86dc314f3c3a65ef6d2",
+        "frame_range": [
+          135,
+          236
+        ],
+        "joint_pose_rad": [
+          -0.13809044659137726,
+          0.00376991112716496,
+          -0.5033180713653564,
+          -0.09463175386190414,
+          0.9046913981437683,
+          0.0961850956082344
+        ]
+      },
+      {
+        "episode_id": "d7476c1868f6415084089c7cfbeee0ff",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000156",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-006.parquet",
+        "data_file_sha256": "094bf12d652fc2094a8eb28e870e32bfc916487080b6914dac8908c1bcee5104",
+        "frame_range": [
+          123,
+          210
+        ],
+        "joint_pose_rad": [
+          -0.10531316697597504,
+          0.00472984230145812,
+          -0.5180311799049377,
+          -0.22748620808124542,
+          0.9494067430496216,
+          0.13807299733161926
+        ]
+      },
+      {
+        "episode_id": "3171c7c357a64b51a16c75bca3065e49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000158",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-007.parquet",
+        "data_file_sha256": "3a7f3baff19e450bd5876784fe6984da5f1ea4b33a3533ddf0090713095f4848",
+        "frame_range": [
+          113,
+          179
+        ],
+        "joint_pose_rad": [
+          -0.11767009645700455,
+          0.0036128314677625895,
+          -0.5162509679794312,
+          -0.15997688472270966,
+          0.95057612657547,
+          0.1624552458524704
+        ]
+      },
+      {
+        "episode_id": "ac5c32adf8e54fb2886b6284931783ad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000159",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-008.parquet",
+        "data_file_sha256": "b33e8b05e29a4058ceb6d3e201773b82203745749f129d13b7024f23844a7165",
+        "frame_range": [
+          114,
+          199
+        ],
+        "joint_pose_rad": [
+          -0.11025244742631912,
+          0.004520402755588293,
+          -0.5279970169067383,
+          -0.13716542720794678,
+          1.0097602605819702,
+          0.09068730473518372
+        ]
+      },
+      {
+        "episode_id": "de0da672e923405ab74f601c571e377b",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000161",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-009.parquet",
+        "data_file_sha256": "eed44909e6c3e3bd77fe4fc08a4bb7d377ebe6045d0d5d26945526dca08f0c58",
+        "frame_range": [
+          115,
+          207
+        ],
+        "joint_pose_rad": [
+          -0.03358013555407524,
+          0.004485496319830418,
+          -0.5276479125022888,
+          -0.1828930526971817,
+          0.957923948764801,
+          0.17243853211402893
+        ]
+      },
+      {
+        "episode_id": "bd0d6cc6ee3048d1a5573069141f84fb",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000162",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-010.parquet",
+        "data_file_sha256": "9cb447cc066860040ed9b513ec733e74c13b49e11f6b65bb4fbd8e77b45c8055",
+        "frame_range": [
+          132,
+          216
+        ],
+        "joint_pose_rad": [
+          -0.11534880846738815,
+          0.005201081279665232,
+          -0.47888344526290894,
+          -0.19977039098739624,
+          0.8526107668876648,
+          0.1385093331336975
+        ]
+      },
+      {
+        "episode_id": "586d07fa156c4421897c89ec5a30f16d",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000163",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-011.parquet",
+        "data_file_sha256": "5436f67210afd2eed60095ef88b7128e57f108c0e1875446d3c6ba03ae6e04cc",
+        "frame_range": [
+          117,
+          208
+        ],
+        "joint_pose_rad": [
+          -0.011536626145243645,
+          0.004468042869120836,
+          -0.4775744378566742,
+          -0.30258771777153015,
+          0.8537801504135132,
+          0.28581511974334717
+        ]
+      },
+      {
+        "episode_id": "11579cda9af8486db17fb157d3bb16b6",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000164",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-012.parquet",
+        "data_file_sha256": "c359836f3b45c69c0a42d5ecc6216e45238047b6310a57af74b9504bd78aa8eb",
+        "frame_range": [
+          119,
+          207
+        ],
+        "joint_pose_rad": [
+          -0.10028661787509918,
+          0.004747295752167702,
+          -0.5273337960243225,
+          -0.08681267499923706,
+          0.994959831237793,
+          0.09630727022886276
+        ]
+      },
+      {
+        "episode_id": "b9e86773716d47b79e82f25615f248ed",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000165",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-013.parquet",
+        "data_file_sha256": "f51576723762f72e07f911f27cfd90b9fdf484186e68101467b741c9f6601505",
+        "frame_range": [
+          127,
+          227
+        ],
+        "joint_pose_rad": [
+          -0.057910025119781494,
+          0.005235987715423107,
+          -0.4928460717201233,
+          -0.19881045818328857,
+          0.8848121166229248,
+          0.18352137506008148
+        ]
+      }
+    ],
+    "right_hold": [
+      {
+        "episode_id": "b7c9931e711a4ed89b96a2fd784dd51e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000146",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-000.parquet",
+        "data_file_sha256": "0ffff90afd9d042425812e4192dac4b297bb328f0b8a11627777a40b1a93ae1c",
+        "frame_range": [
+          213,
+          305
+        ],
+        "joint_pose_rad": [
+          0.5984559655189514,
+          1.8184236288070679,
+          -1.9986987113952637,
+          -0.23783601820468903,
+          1.2421857118606567,
+          -0.8312479853630066
+        ]
+      },
+      {
+        "episode_id": "c254a4f63eeb4b6fa673d76135f258db",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000150",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-001.parquet",
+        "data_file_sha256": "747c4666edb9c8ad9a551deba289f06a61dab0d5f07ec27cca1592007d7807ec",
+        "frame_range": [
+          205,
+          288
+        ],
+        "joint_pose_rad": [
+          0.4194026291370392,
+          1.8990927934646606,
+          -1.8373605012893677,
+          0.12063715606927872,
+          1.2286245822906494,
+          -1.1810294389724731
+        ]
+      },
+      {
+        "episode_id": "894b7cd257ae43998a9f323e5e086444",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000152",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-002.parquet",
+        "data_file_sha256": "f42fa444747ac941430b3d688ea7c58b805d1ab6d23b633efee017d0104a9039",
+        "frame_range": [
+          227,
+          295
+        ],
+        "joint_pose_rad": [
+          0.38866737484931946,
+          1.9185532331466675,
+          -1.8864390850067139,
+          0.27752479910850525,
+          1.234104871749878,
+          -1.22272527217865
+        ]
+      },
+      {
+        "episode_id": "f1a804cee7ef47e4877fe59ff1e5261e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000153",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-003.parquet",
+        "data_file_sha256": "c890e929567c8c1ffc5642b70c700b1dbc0b832f793aeea0b8f9298825d4206d",
+        "frame_range": [
+          203,
+          279
+        ],
+        "joint_pose_rad": [
+          0.36397096514701843,
+          2.0623507499694824,
+          -1.9195829629898071,
+          0.3141592741012573,
+          1.2302477359771729,
+          -1.2264777421951294
+        ]
+      },
+      {
+        "episode_id": "c350ab91cbf9472ab10f09e0a1495f49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000154",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-004.parquet",
+        "data_file_sha256": "8766be4db815ac94859643a89c52a6f6ba3a38e49ec82b2c19d75027106b7d31",
+        "frame_range": [
+          227,
+          310
+        ],
+        "joint_pose_rad": [
+          0.3493974506855011,
+          2.0431346893310547,
+          -1.9755905866622925,
+          0.3721390962600708,
+          1.2312076091766357,
+          -1.2843703031539917
+        ]
+      },
+      {
+        "episode_id": "23278c32218941678b52ab922aa00cad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000155",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-005.parquet",
+        "data_file_sha256": "3d68022533bbae59c09a61fdcb5136ef9adfb89858ffb86dc314f3c3a65ef6d2",
+        "frame_range": [
+          223,
+          310
+        ],
+        "joint_pose_rad": [
+          0.39673078060150146,
+          2.0394346714019775,
+          -1.9296185970306396,
+          0.2776644229888916,
+          1.2309632301330566,
+          -1.257143259048462
+        ]
+      },
+      {
+        "episode_id": "d7476c1868f6415084089c7cfbeee0ff",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000156",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-006.parquet",
+        "data_file_sha256": "094bf12d652fc2094a8eb28e870e32bfc916487080b6914dac8908c1bcee5104",
+        "frame_range": [
+          201,
+          277
+        ],
+        "joint_pose_rad": [
+          0.44052109122276306,
+          1.8278309106826782,
+          -1.6753240823745728,
+          0.10637781769037247,
+          1.1646581888198853,
+          -1.017160415649414
+        ]
+      },
+      {
+        "episode_id": "3171c7c357a64b51a16c75bca3065e49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000158",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-007.parquet",
+        "data_file_sha256": "3a7f3baff19e450bd5876784fe6984da5f1ea4b33a3533ddf0090713095f4848",
+        "frame_range": [
+          201,
+          270
+        ],
+        "joint_pose_rad": [
+          0.3070034086704254,
+          1.9002271890640259,
+          -1.8043737411499023,
+          0.3357838988304138,
+          1.230474591255188,
+          -1.3113007545471191
+        ]
+      },
+      {
+        "episode_id": "ac5c32adf8e54fb2886b6284931783ad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000159",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-008.parquet",
+        "data_file_sha256": "b33e8b05e29a4058ceb6d3e201773b82203745749f129d13b7024f23844a7165",
+        "frame_range": [
+          192,
+          246
+        ],
+        "joint_pose_rad": [
+          0.44282492995262146,
+          1.9248713254928589,
+          -1.9198970794677734,
+          0.10285225510597229,
+          1.2307363748550415,
+          -0.9466491341590881
+        ]
+      },
+      {
+        "episode_id": "de0da672e923405ab74f601c571e377b",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000161",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-009.parquet",
+        "data_file_sha256": "eed44909e6c3e3bd77fe4fc08a4bb7d377ebe6045d0d5d26945526dca08f0c58",
+        "frame_range": [
+          203,
+          273
+        ],
+        "joint_pose_rad": [
+          0.32929128408432007,
+          2.046398639678955,
+          -1.9282397031784058,
+          0.3228161036968231,
+          1.229025959968567,
+          -1.368268370628357
+        ]
+      },
+      {
+        "episode_id": "bd0d6cc6ee3048d1a5573069141f84fb",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000162",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-010.parquet",
+        "data_file_sha256": "9cb447cc066860040ed9b513ec733e74c13b49e11f6b65bb4fbd8e77b45c8055",
+        "frame_range": [
+          209,
+          285
+        ],
+        "joint_pose_rad": [
+          0.3571641743183136,
+          2.150193214416504,
+          -1.9954873323440552,
+          0.31330406665802,
+          1.223877191543579,
+          -1.2185190916061401
+        ]
+      },
+      {
+        "episode_id": "586d07fa156c4421897c89ec5a30f16d",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000163",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-011.parquet",
+        "data_file_sha256": "5436f67210afd2eed60095ef88b7128e57f108c0e1875446d3c6ba03ae6e04cc",
+        "frame_range": [
+          201,
+          272
+        ],
+        "joint_pose_rad": [
+          0.2935469150543213,
+          2.058354139328003,
+          -1.9752414226531982,
+          0.4112519323825836,
+          1.2273329496383667,
+          -1.353485345840454
+        ]
+      },
+      {
+        "episode_id": "11579cda9af8486db17fb157d3bb16b6",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000164",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-012.parquet",
+        "data_file_sha256": "c359836f3b45c69c0a42d5ecc6216e45238047b6310a57af74b9504bd78aa8eb",
+        "frame_range": [
+          201,
+          276
+        ],
+        "joint_pose_rad": [
+          0.38779470324516296,
+          1.999396800994873,
+          -1.8369066715240479,
+          0.2833891212940216,
+          1.2293925285339355,
+          -1.2295321226119995
+        ]
+      },
+      {
+        "episode_id": "b9e86773716d47b79e82f25615f248ed",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000165",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-013.parquet",
+        "data_file_sha256": "f51576723762f72e07f911f27cfd90b9fdf484186e68101467b741c9f6601505",
+        "frame_range": [
+          219,
+          286
+        ],
+        "joint_pose_rad": [
+          0.35042721033096313,
+          1.9826940298080444,
+          -1.8982723951339722,
+          0.24736551940441132,
+          1.2298637628555298,
+          -1.2082390785217285
+        ]
+      }
+    ],
+    "left_post": [
+      {
+        "episode_id": "b7c9931e711a4ed89b96a2fd784dd51e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000146",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-000.parquet",
+        "data_file_sha256": "0ffff90afd9d042425812e4192dac4b297bb328f0b8a11627777a40b1a93ae1c",
+        "frame_range": [
+          371,
+          544
+        ],
+        "joint_pose_rad": [
+          0.2842792272567749,
+          2.1483607292175293,
+          -0.8017867803573608,
+          -1.4315016269683838,
+          1.2121660709381104,
+          0.583114504814148
+        ]
+      },
+      {
+        "episode_id": "c254a4f63eeb4b6fa673d76135f258db",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000150",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-001.parquet",
+        "data_file_sha256": "747c4666edb9c8ad9a551deba289f06a61dab0d5f07ec27cca1592007d7807ec",
+        "frame_range": [
+          357,
+          515
+        ],
+        "joint_pose_rad": [
+          0.24726079404354095,
+          2.1190390586853027,
+          -0.7542614936828613,
+          -1.4113430976867676,
+          1.2181525230407715,
+          0.703402578830719
+        ]
+      },
+      {
+        "episode_id": "894b7cd257ae43998a9f323e5e086444",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000152",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-002.parquet",
+        "data_file_sha256": "f42fa444747ac941430b3d688ea7c58b805d1ab6d23b633efee017d0104a9039",
+        "frame_range": [
+          357,
+          524
+        ],
+        "joint_pose_rad": [
+          0.37308159470558167,
+          2.1027727127075195,
+          -0.7397927045822144,
+          -1.4026163816452026,
+          1.2098273038864136,
+          0.7031233310699463
+        ]
+      },
+      {
+        "episode_id": "f1a804cee7ef47e4877fe59ff1e5261e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000153",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-003.parquet",
+        "data_file_sha256": "c890e929567c8c1ffc5642b70c700b1dbc0b832f793aeea0b8f9298825d4206d",
+        "frame_range": [
+          346,
+          531
+        ],
+        "joint_pose_rad": [
+          0.3386462330818176,
+          2.106559991836548,
+          -0.7187963724136353,
+          -1.39076566696167,
+          1.2088674306869507,
+          0.6129072904586792
+        ]
+      },
+      {
+        "episode_id": "c350ab91cbf9472ab10f09e0a1495f49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000154",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-004.parquet",
+        "data_file_sha256": "8766be4db815ac94859643a89c52a6f6ba3a38e49ec82b2c19d75027106b7d31",
+        "frame_range": [
+          386,
+          567
+        ],
+        "joint_pose_rad": [
+          0.3481757342815399,
+          2.0713393688201904,
+          -0.7318165302276611,
+          -1.3573774099349976,
+          1.2083263397216797,
+          0.6279171109199524
+        ]
+      },
+      {
+        "episode_id": "23278c32218941678b52ab922aa00cad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000155",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-005.parquet",
+        "data_file_sha256": "3d68022533bbae59c09a61fdcb5136ef9adfb89858ffb86dc314f3c3a65ef6d2",
+        "frame_range": [
+          372,
+          556
+        ],
+        "joint_pose_rad": [
+          0.39392080903053284,
+          2.004091739654541,
+          -0.591457188129425,
+          -1.3455266952514648,
+          1.2105603218078613,
+          0.8098153471946716
+        ]
+      },
+      {
+        "episode_id": "d7476c1868f6415084089c7cfbeee0ff",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000156",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-006.parquet",
+        "data_file_sha256": "094bf12d652fc2094a8eb28e870e32bfc916487080b6914dac8908c1bcee5104",
+        "frame_range": [
+          347,
+          508
+        ],
+        "joint_pose_rad": [
+          0.3597123622894287,
+          2.1001198291778564,
+          -0.7077310085296631,
+          -1.4228098392486572,
+          1.2210323810577393,
+          0.7889586091041565
+        ]
+      },
+      {
+        "episode_id": "3171c7c357a64b51a16c75bca3065e49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000158",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-007.parquet",
+        "data_file_sha256": "3a7f3baff19e450bd5876784fe6984da5f1ea4b33a3533ddf0090713095f4848",
+        "frame_range": [
+          350,
+          493
+        ],
+        "joint_pose_rad": [
+          0.47420597076416016,
+          2.0231683254241943,
+          -0.5554510354995728,
+          -1.4208027124404907,
+          1.2069998979568481,
+          0.7641051411628723
+        ]
+      },
+      {
+        "episode_id": "ac5c32adf8e54fb2886b6284931783ad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000159",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-008.parquet",
+        "data_file_sha256": "b33e8b05e29a4058ceb6d3e201773b82203745749f129d13b7024f23844a7165",
+        "frame_range": [
+          312,
+          474
+        ],
+        "joint_pose_rad": [
+          0.41233402490615845,
+          2.0524723529815674,
+          -0.5454851984977722,
+          -1.4885563850402832,
+          1.2096178531646729,
+          0.874305248260498
+        ]
+      },
+      {
+        "episode_id": "de0da672e923405ab74f601c571e377b",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000161",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-009.parquet",
+        "data_file_sha256": "eed44909e6c3e3bd77fe4fc08a4bb7d377ebe6045d0d5d26945526dca08f0c58",
+        "frame_range": [
+          340,
+          503
+        ],
+        "joint_pose_rad": [
+          0.34063589572906494,
+          2.1050240993499756,
+          -0.775449812412262,
+          -1.4043617248535156,
+          1.2108047008514404,
+          0.7860962748527527
+        ]
+      },
+      {
+        "episode_id": "bd0d6cc6ee3048d1a5573069141f84fb",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000162",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-010.parquet",
+        "data_file_sha256": "9cb447cc066860040ed9b513ec733e74c13b49e11f6b65bb4fbd8e77b45c8055",
+        "frame_range": [
+          341,
+          501
+        ],
+        "joint_pose_rad": [
+          0.2972644865512848,
+          2.1407859325408936,
+          -0.8250346183776855,
+          -1.3692108392715454,
+          1.2104730606079102,
+          0.6029414534568787
+        ]
+      },
+      {
+        "episode_id": "586d07fa156c4421897c89ec5a30f16d",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000163",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-011.parquet",
+        "data_file_sha256": "5436f67210afd2eed60095ef88b7128e57f108c0e1875446d3c6ba03ae6e04cc",
+        "frame_range": [
+          331,
+          451
+        ],
+        "joint_pose_rad": [
+          0.40947169065475464,
+          2.1312389373779297,
+          -0.8316668272018433,
+          -1.4130359888076782,
+          1.2083263397216797,
+          0.6529276967048645
+        ]
+      },
+      {
+        "episode_id": "11579cda9af8486db17fb157d3bb16b6",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000164",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-012.parquet",
+        "data_file_sha256": "c359836f3b45c69c0a42d5ecc6216e45238047b6310a57af74b9504bd78aa8eb",
+        "frame_range": [
+          336,
+          512
+        ],
+        "joint_pose_rad": [
+          0.3003711700439453,
+          2.064532518386841,
+          -0.6020862460136414,
+          -1.4633888006210327,
+          1.210403323173523,
+          0.8536056280136108
+        ]
+      },
+      {
+        "episode_id": "b9e86773716d47b79e82f25615f248ed",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000165",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-013.parquet",
+        "data_file_sha256": "f51576723762f72e07f911f27cfd90b9fdf484186e68101467b741c9f6601505",
+        "frame_range": [
+          396,
+          524
+        ],
+        "joint_pose_rad": [
+          0.3998549282550812,
+          2.0413546562194824,
+          -0.5308942794799805,
+          -1.4782589673995972,
+          1.209722638130188,
+          0.9412037134170532
+        ]
+      }
+    ],
+    "right_finish": [
+      {
+        "episode_id": "b7c9931e711a4ed89b96a2fd784dd51e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000146",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-000.parquet",
+        "data_file_sha256": "0ffff90afd9d042425812e4192dac4b297bb328f0b8a11627777a40b1a93ae1c",
+        "frame_range": [
+          542,
+          547
+        ],
+        "joint_pose_rad": [
+          0.6010565161705017,
+          1.9914206266403198,
+          -1.5350345373153687,
+          -0.02790781483054161,
+          1.2204738855361938,
+          -0.044087015092372894
+        ]
+      },
+      {
+        "episode_id": "c254a4f63eeb4b6fa673d76135f258db",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000150",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-001.parquet",
+        "data_file_sha256": "747c4666edb9c8ad9a551deba289f06a61dab0d5f07ec27cca1592007d7807ec",
+        "frame_range": [
+          515,
+          520
+        ],
+        "joint_pose_rad": [
+          0.608875572681427,
+          1.5811635255813599,
+          -1.2351869344711304,
+          0.1368512660264969,
+          1.1730009317398071,
+          -0.10012953728437424
+        ]
+      },
+      {
+        "episode_id": "894b7cd257ae43998a9f323e5e086444",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000152",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-002.parquet",
+        "data_file_sha256": "f42fa444747ac941430b3d688ea7c58b805d1ab6d23b633efee017d0104a9039",
+        "frame_range": [
+          522,
+          527
+        ],
+        "joint_pose_rad": [
+          0.6817430853843689,
+          1.7161822319030762,
+          -1.4878756999969482,
+          0.06082472577691078,
+          1.212654709815979,
+          -0.15770794451236725
+        ]
+      },
+      {
+        "episode_id": "f1a804cee7ef47e4877fe59ff1e5261e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000153",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-003.parquet",
+        "data_file_sha256": "c890e929567c8c1ffc5642b70c700b1dbc0b832f793aeea0b8f9298825d4206d",
+        "frame_range": [
+          527,
+          532
+        ],
+        "joint_pose_rad": [
+          0.5547528862953186,
+          2.0381083488464355,
+          -1.6397892236709595,
+          0.13548991084098816,
+          1.243198037147522,
+          -0.16095426678657532
+        ]
+      },
+      {
+        "episode_id": "c350ab91cbf9472ab10f09e0a1495f49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000154",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-004.parquet",
+        "data_file_sha256": "8766be4db815ac94859643a89c52a6f6ba3a38e49ec82b2c19d75027106b7d31",
+        "frame_range": [
+          563,
+          568
+        ],
+        "joint_pose_rad": [
+          0.5233020782470703,
+          2.075859785079956,
+          -1.6625657081604004,
+          0.12971286475658417,
+          1.2342793941497803,
+          -0.1716705858707428
+        ]
+      },
+      {
+        "episode_id": "23278c32218941678b52ab922aa00cad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000155",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-005.parquet",
+        "data_file_sha256": "3d68022533bbae59c09a61fdcb5136ef9adfb89858ffb86dc314f3c3a65ef6d2",
+        "frame_range": [
+          551,
+          556
+        ],
+        "joint_pose_rad": [
+          0.6364168524742126,
+          1.9323238134384155,
+          -1.451136589050293,
+          0.1350710242986679,
+          1.2344365119934082,
+          -0.21306979656219482
+        ]
+      },
+      {
+        "episode_id": "d7476c1868f6415084089c7cfbeee0ff",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000156",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-006.parquet",
+        "data_file_sha256": "094bf12d652fc2094a8eb28e870e32bfc916487080b6914dac8908c1bcee5104",
+        "frame_range": [
+          502,
+          507
+        ],
+        "joint_pose_rad": [
+          0.5896245837211609,
+          2.0388762950897217,
+          -1.5915483236312866,
+          0.18313740193843842,
+          1.2207356691360474,
+          -0.20982348918914795
+        ]
+      },
+      {
+        "episode_id": "3171c7c357a64b51a16c75bca3065e49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000158",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-007.parquet",
+        "data_file_sha256": "3a7f3baff19e450bd5876784fe6984da5f1ea4b33a3533ddf0090713095f4848",
+        "frame_range": [
+          489,
+          494
+        ],
+        "joint_pose_rad": [
+          0.6387556195259094,
+          1.8035359382629395,
+          -1.3781119585037231,
+          0.09482374042272568,
+          1.1525455713272095,
+          -0.13405874371528625
+        ]
+      },
+      {
+        "episode_id": "ac5c32adf8e54fb2886b6284931783ad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000159",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-008.parquet",
+        "data_file_sha256": "b33e8b05e29a4058ceb6d3e201773b82203745749f129d13b7024f23844a7165",
+        "frame_range": [
+          468,
+          473
+        ],
+        "joint_pose_rad": [
+          0.5884552001953125,
+          1.9427783489227295,
+          -1.4576292037963867,
+          0.18250907957553864,
+          1.1384782791137695,
+          -0.19020597636699677
+        ]
+      },
+      {
+        "episode_id": "de0da672e923405ab74f601c571e377b",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000161",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-009.parquet",
+        "data_file_sha256": "eed44909e6c3e3bd77fe4fc08a4bb7d377ebe6045d0d5d26945526dca08f0c58",
+        "frame_range": [
+          497,
+          502
+        ],
+        "joint_pose_rad": [
+          0.5890835523605347,
+          1.8353184461593628,
+          -1.6021424531936646,
+          0.0988030880689621,
+          1.2205785512924194,
+          -0.18645352125167847
+        ]
+      },
+      {
+        "episode_id": "bd0d6cc6ee3048d1a5573069141f84fb",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000162",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-010.parquet",
+        "data_file_sha256": "9cb447cc066860040ed9b513ec733e74c13b49e11f6b65bb4fbd8e77b45c8055",
+        "frame_range": [
+          497,
+          502
+        ],
+        "joint_pose_rad": [
+          0.5900608897209167,
+          1.7303369045257568,
+          -1.45302152633667,
+          0.10562732815742493,
+          1.2182223796844482,
+          -0.14552555978298187
+        ]
+      },
+      {
+        "episode_id": "586d07fa156c4421897c89ec5a30f16d",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000163",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-011.parquet",
+        "data_file_sha256": "5436f67210afd2eed60095ef88b7128e57f108c0e1875446d3c6ba03ae6e04cc",
+        "frame_range": [
+          504,
+          509
+        ],
+        "joint_pose_rad": [
+          0.6123661994934082,
+          1.959638237953186,
+          -1.8003944158554077,
+          0.07649777829647064,
+          1.2292178869247437,
+          -0.10213667154312134
+        ]
+      },
+      {
+        "episode_id": "11579cda9af8486db17fb157d3bb16b6",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000164",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-012.parquet",
+        "data_file_sha256": "c359836f3b45c69c0a42d5ecc6216e45238047b6310a57af74b9504bd78aa8eb",
+        "frame_range": [
+          513,
+          518
+        ],
+        "joint_pose_rad": [
+          0.6124011278152466,
+          1.912671446800232,
+          -1.4281156063079834,
+          0.0547160729765892,
+          1.2054814100265503,
+          -0.17210692167282104
+        ]
+      },
+      {
+        "episode_id": "b9e86773716d47b79e82f25615f248ed",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000165",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-013.parquet",
+        "data_file_sha256": "f51576723762f72e07f911f27cfd90b9fdf484186e68101467b741c9f6601505",
+        "frame_range": [
+          518,
+          523
+        ],
+        "joint_pose_rad": [
+          0.6824761033058167,
+          1.9283794164657593,
+          -1.4273651838302612,
+          0.10693632066249847,
+          1.2487655878067017,
+          -0.08162905275821686
+        ]
+      }
+    ],
+    "return_left": [
+      {
+        "episode_id": "b7c9931e711a4ed89b96a2fd784dd51e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000146",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-000.parquet",
+        "data_file_sha256": "0ffff90afd9d042425812e4192dac4b297bb328f0b8a11627777a40b1a93ae1c",
+        "frame_range": [
+          583,
+          586
+        ],
+        "joint_pose_rad": [
+          -0.14941763877868652,
+          0.005497787147760391,
+          -0.44518113136291504,
+          -0.24274039268493652,
+          0.771959125995636,
+          0.1857553869485855
+        ]
+      },
+      {
+        "episode_id": "c254a4f63eeb4b6fa673d76135f258db",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000150",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-001.parquet",
+        "data_file_sha256": "747c4666edb9c8ad9a551deba289f06a61dab0d5f07ec27cca1592007d7807ec",
+        "frame_range": [
+          557,
+          560
+        ],
+        "joint_pose_rad": [
+          -0.054681167006492615,
+          0.004764748737215996,
+          -0.5249077677726746,
+          -0.1647416353225708,
+          1.136610746383667,
+          0.07848745584487915
+        ]
+      },
+      {
+        "episode_id": "894b7cd257ae43998a9f323e5e086444",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000152",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-002.parquet",
+        "data_file_sha256": "f42fa444747ac941430b3d688ea7c58b805d1ab6d23b633efee017d0104a9039",
+        "frame_range": [
+          547,
+          550
+        ],
+        "joint_pose_rad": [
+          -0.2194751501083374,
+          0.003403392154723406,
+          -0.5260422229766846,
+          0.042673300951719284,
+          0.962165117263794,
+          -0.01975712738931179
+        ]
+      },
+      {
+        "episode_id": "f1a804cee7ef47e4877fe59ff1e5261e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000153",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-003.parquet",
+        "data_file_sha256": "c890e929567c8c1ffc5642b70c700b1dbc0b832f793aeea0b8f9298825d4206d",
+        "frame_range": [
+          560,
+          563
+        ],
+        "joint_pose_rad": [
+          -0.14992378652095795,
+          0.004520402755588293,
+          -0.4927762746810913,
+          -0.01961750164628029,
+          0.8823686838150024,
+          0.005899212788790464
+        ]
+      },
+      {
+        "episode_id": "c350ab91cbf9472ab10f09e0a1495f49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000154",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-004.parquet",
+        "data_file_sha256": "8766be4db815ac94859643a89c52a6f6ba3a38e49ec82b2c19d75027106b7d31",
+        "frame_range": [
+          598,
+          601
+        ],
+        "joint_pose_rad": [
+          -0.12166690081357956,
+          0.0035604715812951326,
+          -0.5148372054100037,
+          -0.21999874711036682,
+          0.9358804225921631,
+          0.24258331954479218
+        ]
+      },
+      {
+        "episode_id": "23278c32218941678b52ab922aa00cad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000155",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-005.parquet",
+        "data_file_sha256": "3d68022533bbae59c09a61fdcb5136ef9adfb89858ffb86dc314f3c3a65ef6d2",
+        "frame_range": [
+          583,
+          586
+        ],
+        "joint_pose_rad": [
+          -0.03321361541748047,
+          0.0036128314677625895,
+          -0.528276264667511,
+          -0.1952674388885498,
+          0.99208003282547,
+          0.23280946910381317
+        ]
+      },
+      {
+        "episode_id": "d7476c1868f6415084089c7cfbeee0ff",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000156",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-006.parquet",
+        "data_file_sha256": "094bf12d652fc2094a8eb28e870e32bfc916487080b6914dac8908c1bcee5104",
+        "frame_range": [
+          535,
+          538
+        ],
+        "joint_pose_rad": [
+          -0.09833185374736786,
+          0.005846852902323008,
+          -0.5157273411750793,
+          -0.17493435740470886,
+          1.0586295127868652,
+          0.13353514671325684
+        ]
+      },
+      {
+        "episode_id": "3171c7c357a64b51a16c75bca3065e49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000158",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-007.parquet",
+        "data_file_sha256": "3a7f3baff19e450bd5876784fe6984da5f1ea4b33a3533ddf0090713095f4848",
+        "frame_range": [
+          518,
+          521
+        ],
+        "joint_pose_rad": [
+          -0.136537104845047,
+          0.003944444004446268,
+          -0.5146976113319397,
+          -0.0200189258903265,
+          0.9277471899986267,
+          0.052028264850378036
+        ]
+      },
+      {
+        "episode_id": "ac5c32adf8e54fb2886b6284931783ad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000159",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-008.parquet",
+        "data_file_sha256": "b33e8b05e29a4058ceb6d3e201773b82203745749f129d13b7024f23844a7165",
+        "frame_range": [
+          498,
+          501
+        ],
+        "joint_pose_rad": [
+          -0.12493066489696503,
+          0.00472984230145812,
+          -0.5281890034675598,
+          -0.08625417202711105,
+          0.9641024470329285,
+          0.08997172117233276
+        ]
+      },
+      {
+        "episode_id": "de0da672e923405ab74f601c571e377b",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000161",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-009.parquet",
+        "data_file_sha256": "eed44909e6c3e3bd77fe4fc08a4bb7d377ebe6045d0d5d26945526dca08f0c58",
+        "frame_range": [
+          529,
+          532
+        ],
+        "joint_pose_rad": [
+          -0.09075712412595749,
+          0.006108652334660292,
+          -0.46506044268608093,
+          -0.3199886679649353,
+          0.8289092183113098,
+          0.27633798122406006
+        ]
+      },
+      {
+        "episode_id": "bd0d6cc6ee3048d1a5573069141f84fb",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000162",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-010.parquet",
+        "data_file_sha256": "9cb447cc066860040ed9b513ec733e74c13b49e11f6b65bb4fbd8e77b45c8055",
+        "frame_range": [
+          531,
+          534
+        ],
+        "joint_pose_rad": [
+          -0.2203478217124939,
+          0.0051312679424881935,
+          -0.4803844094276428,
+          0.011239920742809772,
+          0.8598713874816895,
+          0.0
+        ]
+      },
+      {
+        "episode_id": "586d07fa156c4421897c89ec5a30f16d",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000163",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-011.parquet",
+        "data_file_sha256": "5436f67210afd2eed60095ef88b7128e57f108c0e1875446d3c6ba03ae6e04cc",
+        "frame_range": [
+          542,
+          545
+        ],
+        "joint_pose_rad": [
+          -0.0685565322637558,
+          0.00472984230145812,
+          -0.5280842781066895,
+          -0.189560204744339,
+          0.9951343536376953,
+          0.16432274878025055
+        ]
+      },
+      {
+        "episode_id": "11579cda9af8486db17fb157d3bb16b6",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000164",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-012.parquet",
+        "data_file_sha256": "c359836f3b45c69c0a42d5ecc6216e45238047b6310a57af74b9504bd78aa8eb",
+        "frame_range": [
+          539,
+          542
+        ],
+        "joint_pose_rad": [
+          -0.1264840066432953,
+          0.003996803890913725,
+          -0.4919734001159668,
+          -0.11159635335206985,
+          0.8822813630104065,
+          0.13316862285137177
+        ]
+      },
+      {
+        "episode_id": "b9e86773716d47b79e82f25615f248ed",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000165",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-013.parquet",
+        "data_file_sha256": "f51576723762f72e07f911f27cfd90b9fdf484186e68101467b741c9f6601505",
+        "frame_range": [
+          554,
+          557
+        ],
+        "joint_pose_rad": [
+          -0.11400490999221802,
+          0.0036826448049396276,
+          -0.5241223573684692,
+          -0.12369148433208466,
+          0.9512742757797241,
+          0.13578662276268005
+        ]
+      }
+    ],
+    "return_right": [
+      {
+        "episode_id": "b7c9931e711a4ed89b96a2fd784dd51e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000146",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-000.parquet",
+        "data_file_sha256": "0ffff90afd9d042425812e4192dac4b297bb328f0b8a11627777a40b1a93ae1c",
+        "frame_range": [
+          583,
+          586
+        ],
+        "joint_pose_rad": [
+          0.1241278126835823,
+          0.0025307273026555777,
+          -0.4995306730270386,
+          0.29251718521118164,
+          0.8997172117233276,
+          -0.25307273864746094
+        ]
+      },
+      {
+        "episode_id": "c254a4f63eeb4b6fa673d76135f258db",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000150",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-001.parquet",
+        "data_file_sha256": "747c4666edb9c8ad9a551deba289f06a61dab0d5f07ec27cca1592007d7807ec",
+        "frame_range": [
+          557,
+          560
+        ],
+        "joint_pose_rad": [
+          0.2056521475315094,
+          0.005427973810583353,
+          -0.5219407081604004,
+          0.12925907969474792,
+          0.9426523447036743,
+          -0.11135200411081314
+        ]
+      },
+      {
+        "episode_id": "894b7cd257ae43998a9f323e5e086444",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000152",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-002.parquet",
+        "data_file_sha256": "f42fa444747ac941430b3d688ea7c58b805d1ab6d23b633efee017d0104a9039",
+        "frame_range": [
+          547,
+          550
+        ],
+        "joint_pose_rad": [
+          0.1382649838924408,
+          0.006230825558304787,
+          -0.5344721674919128,
+          0.17259560525417328,
+          1.0244035720825195,
+          -0.19605283439159393
+        ]
+      },
+      {
+        "episode_id": "f1a804cee7ef47e4877fe59ff1e5261e",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000153",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-003.parquet",
+        "data_file_sha256": "c890e929567c8c1ffc5642b70c700b1dbc0b832f793aeea0b8f9298825d4206d",
+        "frame_range": [
+          560,
+          563
+        ],
+        "joint_pose_rad": [
+          0.1111774742603302,
+          0.003298672381788492,
+          -0.5232322812080383,
+          0.20385445654392242,
+          0.9632472395896912,
+          -0.26801276206970215
+        ]
+      },
+      {
+        "episode_id": "c350ab91cbf9472ab10f09e0a1495f49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000154",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-004.parquet",
+        "data_file_sha256": "8766be4db815ac94859643a89c52a6f6ba3a38e49ec82b2c19d75027106b7d31",
+        "frame_range": [
+          598,
+          601
+        ],
+        "joint_pose_rad": [
+          0.1929810494184494,
+          0.0021816615480929613,
+          -0.5134758949279785,
+          0.1367989033460617,
+          0.9158440828323364,
+          -0.14327408373355865
+        ]
+      },
+      {
+        "episode_id": "23278c32218941678b52ab922aa00cad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000155",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-005.parquet",
+        "data_file_sha256": "3d68022533bbae59c09a61fdcb5136ef9adfb89858ffb86dc314f3c3a65ef6d2",
+        "frame_range": [
+          583,
+          586
+        ],
+        "joint_pose_rad": [
+          0.12899728119373322,
+          0.0024783676490187645,
+          -0.5232322812080383,
+          0.1635722517967224,
+          0.952094554901123,
+          -0.23479914665222168
+        ]
+      },
+      {
+        "episode_id": "d7476c1868f6415084089c7cfbeee0ff",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000156",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-006.parquet",
+        "data_file_sha256": "094bf12d652fc2094a8eb28e870e32bfc916487080b6914dac8908c1bcee5104",
+        "frame_range": [
+          535,
+          538
+        ],
+        "joint_pose_rad": [
+          0.26342254877090454,
+          0.0024958208668977022,
+          -0.5183976888656616,
+          0.11121238023042679,
+          0.9152681231498718,
+          -0.07571238279342651
+        ]
+      },
+      {
+        "episode_id": "3171c7c357a64b51a16c75bca3065e49",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000158",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-007.parquet",
+        "data_file_sha256": "3a7f3baff19e450bd5876784fe6984da5f1ea4b33a3533ddf0090713095f4848",
+        "frame_range": [
+          518,
+          521
+        ],
+        "joint_pose_rad": [
+          0.1711120754480362,
+          0.006649704650044441,
+          -0.4765970706939697,
+          0.21870720386505127,
+          0.8407251238822937,
+          -0.15039502084255219
+        ]
+      },
+      {
+        "episode_id": "ac5c32adf8e54fb2886b6284931783ad",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000159",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-008.parquet",
+        "data_file_sha256": "b33e8b05e29a4058ceb6d3e201773b82203745749f129d13b7024f23844a7165",
+        "frame_range": [
+          498,
+          501
+        ],
+        "joint_pose_rad": [
+          0.11150908470153809,
+          0.005969026125967503,
+          -0.5332155227661133,
+          0.22502529621124268,
+          0.9949423670768738,
+          -0.19734437763690948
+        ]
+      },
+      {
+        "episode_id": "de0da672e923405ab74f601c571e377b",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000161",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-009.parquet",
+        "data_file_sha256": "eed44909e6c3e3bd77fe4fc08a4bb7d377ebe6045d0d5d26945526dca08f0c58",
+        "frame_range": [
+          529,
+          532
+        ],
+        "joint_pose_rad": [
+          0.2549227774143219,
+          0.0045553091913461685,
+          -0.4956211447715759,
+          -0.046652652323246,
+          0.8563109040260315,
+          0.0
+        ]
+      },
+      {
+        "episode_id": "bd0d6cc6ee3048d1a5573069141f84fb",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000162",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-010.parquet",
+        "data_file_sha256": "9cb447cc066860040ed9b513ec733e74c13b49e11f6b65bb4fbd8e77b45c8055",
+        "frame_range": [
+          531,
+          534
+        ],
+        "joint_pose_rad": [
+          0.11632619798183441,
+          0.003909537568688393,
+          -0.5129871964454651,
+          0.21668262779712677,
+          0.9227555990219116,
+          -0.19334757328033447
+        ]
+      },
+      {
+        "episode_id": "586d07fa156c4421897c89ec5a30f16d",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000163",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-011.parquet",
+        "data_file_sha256": "5436f67210afd2eed60095ef88b7128e57f108c0e1875446d3c6ba03ae6e04cc",
+        "frame_range": [
+          542,
+          545
+        ],
+        "joint_pose_rad": [
+          0.1382649838924408,
+          0.003577925032004714,
+          -0.5292187333106995,
+          0.21647319197654724,
+          0.9662840962409973,
+          -0.1883559376001358
+        ]
+      },
+      {
+        "episode_id": "11579cda9af8486db17fb157d3bb16b6",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000164",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-012.parquet",
+        "data_file_sha256": "c359836f3b45c69c0a42d5ecc6216e45238047b6310a57af74b9504bd78aa8eb",
+        "frame_range": [
+          539,
+          542
+        ],
+        "joint_pose_rad": [
+          0.16371189057826996,
+          0.006265731994062662,
+          -0.5126380920410156,
+          0.18020524084568024,
+          0.9222843647003174,
+          -0.1849176287651062
+        ]
+      },
+      {
+        "episode_id": "b9e86773716d47b79e82f25615f248ed",
+        "source_episode": "/media/mips/adc14a3b-847d-468f-9afe-1a31f44f3919/pi05_datas/new_episode/episode_000165",
+        "data_file": "/home/mips/pi05_datas/lerobot/banana20_effort_20261217_v1/train/data/chunk-000/file-013.parquet",
+        "data_file_sha256": "f51576723762f72e07f911f27cfd90b9fdf484186e68101467b741c9f6601505",
+        "frame_range": [
+          554,
+          557
+        ],
+        "joint_pose_rad": [
+          0.2831971347332001,
+          0.00457276264205575,
+          -0.4868246912956238,
+          0.0,
+          0.8412661552429199,
+          0.04658283665776253
+        ]
+      }
+    ]
+  },
+  "说明": "仅使用本轮14条训练示教，验证集和测试集未参与姿态提取。静止段由2秒关节窗口及另一臂活动提取；末尾回位参考取已确认完整任务的最后3帧。每个参考保留独立源，不平均不同夹持姿态；执行时再次投影到本次安全限位交集。"
+}

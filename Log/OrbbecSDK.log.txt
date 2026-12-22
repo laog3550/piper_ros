@@ -1,0 +1,51 @@
+[12/13 20:12:44.575014][info][966401][HostTimestampProvider.cpp:36] Update clock type to: realtime(0)
+[12/13 20:12:44.577385][warning][966401][UsbEnumeratorLibusb.cpp:159] Invalid descriptor index: 0
+[12/13 20:12:44.577503][error][966401][UsbEnumeratorLibusb.cpp:424] Failed to query USB device serial number
+[12/13 20:12:44.581335][info][966401][LinuxUsbPal.cpp:334] Create PollingDeviceWatcher!
+[12/13 20:12:44.581350][info][966401][DeviceManager.cpp:25] Current found device(s): (3)
+[12/13 20:12:44.581354][info][966401][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV275610002H, Connection: USB3.2
+[12/13 20:12:44.581355][info][966401][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV27561000MR, Connection: USB3.2
+[12/13 20:12:44.581356][info][966401][DeviceManager.cpp:34] 	- Name: Gemini 336L, PID: 0x0807, SN/ID: CPCBC530007R, Connection: USB3.2
+[12/13 20:12:44.581359][info][966401][DeviceManager.cpp:463] Enable net device enumeration: true
+[12/13 20:12:45.587498][info][966401][DeviceManager.cpp:25] Current device(s) list: (3)
+[12/13 20:12:45.587524][info][966401][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV275610002H, Connection: USB3.2
+[12/13 20:12:45.587527][info][966401][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV27561000MR, Connection: USB3.2
+[12/13 20:12:45.587530][info][966401][DeviceManager.cpp:34] 	- Name: Gemini 336L, PID: 0x0807, SN/ID: CPCBC530007R, Connection: USB3.2
+[12/13 20:12:45.587536][info][966401][DeviceManager.cpp:463] Enable net device enumeration: false
+[12/13 20:12:46.601815][info][966401][G305Device.cpp:616] UVCAutoRebootOnFault=false for device: Gemini 305
+[12/13 20:12:46.608337][info][966401][DeviceBase.cpp:742] key: AppSlot,value:1
+[12/13 20:12:46.608350][info][966401][DeviceBase.cpp:742] key: HwType,value:S1
+[12/13 20:12:46.608355][info][966401][DeviceBase.cpp:742] key: HwVer,value:V1.3
+[12/13 20:12:46.608359][info][966401][DeviceBase.cpp:742] key: IspFwVer,value:20260424
+[12/13 20:12:46.608363][info][966401][DeviceBase.cpp:742] key: IspNeedVer,value:20250920
+[12/13 20:12:46.608369][info][966401][DeviceBase.cpp:742] key: PresetVer,value:0.0.9
+[12/13 20:12:46.810818][info][966401][DeviceManager.cpp:200] Device created successfully! Name: Gemini 305, PID: 0x0840, SN/ID: CV275610002H FW: 1.0.70
+[12/13 20:13:22.671161][info][966626][HostTimestampProvider.cpp:36] Update clock type to: realtime(0)
+[12/13 20:13:22.673360][warning][966626][UsbEnumeratorLibusb.cpp:159] Invalid descriptor index: 0
+[12/13 20:13:22.673405][error][966626][UsbEnumeratorLibusb.cpp:424] Failed to query USB device serial number
+[12/13 20:13:22.677308][info][966626][LinuxUsbPal.cpp:334] Create PollingDeviceWatcher!
+[12/13 20:13:22.677326][info][966626][DeviceManager.cpp:25] Current found device(s): (3)
+[12/13 20:13:22.677329][info][966626][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV275610002H, Connection: USB3.2
+[12/13 20:13:22.677331][info][966626][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV27561000MR, Connection: USB3.2
+[12/13 20:13:22.677332][info][966626][DeviceManager.cpp:34] 	- Name: Gemini 336L, PID: 0x0807, SN/ID: CPCBC530007R, Connection: USB3.2
+[12/13 20:13:22.677335][info][966626][DeviceManager.cpp:463] Enable net device enumeration: true
+[12/13 20:13:23.683876][info][966626][DeviceManager.cpp:25] Current device(s) list: (3)
+[12/13 20:13:23.683906][info][966626][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV275610002H, Connection: USB3.2
+[12/13 20:13:23.683910][info][966626][DeviceManager.cpp:34] 	- Name: Gemini 305, PID: 0x0840, SN/ID: CV27561000MR, Connection: USB3.2
+[12/13 20:13:23.683913][info][966626][DeviceManager.cpp:34] 	- Name: Gemini 336L, PID: 0x0807, SN/ID: CPCBC530007R, Connection: USB3.2
+[12/13 20:13:23.683919][info][966626][DeviceManager.cpp:463] Enable net device enumeration: false
+[12/13 20:13:24.698354][info][966626][G305Device.cpp:616] UVCAutoRebootOnFault=false for device: Gemini 305
+[12/13 20:13:24.704751][info][966626][DeviceBase.cpp:742] key: AppSlot,value:1
+[12/13 20:13:24.704761][info][966626][DeviceBase.cpp:742] key: HwType,value:S1
+[12/13 20:13:24.704764][info][966626][DeviceBase.cpp:742] key: HwVer,value:V1.3
+[12/13 20:13:24.704767][info][966626][DeviceBase.cpp:742] key: IspFwVer,value:20260424
+[12/13 20:13:24.704770][info][966626][DeviceBase.cpp:742] key: IspNeedVer,value:20250920
+[12/13 20:13:24.704772][info][966626][DeviceBase.cpp:742] key: PresetVer,value:0.0.9
+[12/13 20:13:24.906371][info][966626][DeviceManager.cpp:200] Device created successfully! Name: Gemini 305, PID: 0x0840, SN/ID: CV275610002H FW: 1.0.70
+[12/13 20:13:24.942557][info][966626][VideoSensor.cpp:61] [CV275610002H] Try to start stream: {type: Color, format: YUYV, width: 640, height: 480, fps: 15}
+[12/13 20:13:24.942573][info][966626][SensorBase.cpp:216] [CV275610002H] Stream state changed from STOPPED to STARTING@Color
+[12/13 20:13:24.942578][info][966626][VideoSensor.cpp:130] [CV275610002H] Start backend stream: {type: Color, format: YUYV, width: 640, height: 480, fps: 15}
+[12/13 20:13:24.946921][info][966656][ObV4lUvcDevicePort.cpp:423] Start to capture: /dev/video22
+[12/13 20:13:32.947072][info][966626][SensorBase.cpp:216] [CV275610002H] Stream state changed from STARTING to STOPPING@Color
+[12/13 20:13:32.960791][info][966626][SensorBase.cpp:216] [CV275610002H] Stream state changed from STOPPING to STOPPED@Color
+[12/13 20:13:32.985795][info][966626][SensorBase.cpp:53] [CV275610002H] SensorBase is destroyed

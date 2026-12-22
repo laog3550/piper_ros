@@ -54,6 +54,15 @@ class FakeBus:
     def shutdown(self):self.closed=True
 
 
+class SilentBus:
+    """总线没有任何帧：模拟 xHCI 掉线后 USB-CAN 适配器静默的现场。"""
+    def __init__(self):self.sent=[];self.closed=False
+    def recv(self,timeout=None):return None
+    def decode(self,can_id,data):return None
+    def send(self,*args,**kwargs):self.sent.append(args)
+    def shutdown(self):self.closed=True
+
+
 class StateTests(unittest.TestCase):
     def with_bus(self,bus,function,*args):
         with patch.object(ret.can,'Bus',return_value=bus),\
@@ -89,6 +98,12 @@ class StateTests(unittest.TestCase):
             self.with_bus(FakeBus(foreign=True),ret.require_ready,'can_left',.01)
         self.assertIn('其他指令源',str(caught.exception))
 
+    def test_silent_bus_is_reported_as_adapter_silence(self):
+        with self.assertRaises(ret.Refused) as caught:
+            self.with_bus(SilentBus(),ret.require_ready,'can_left',.01)
+        self.assertIn('无反馈帧',str(caught.exception))
+        self.assertIn('runtime suspend/resume',str(caught.exception))
+
 
 class RecoverTests(unittest.TestCase):
     def recover(self,bus):
@@ -99,6 +114,12 @@ class RecoverTests(unittest.TestCase):
     def test_ready_arm_sends_nothing(self):
         bus=FakeBus()
         self.assertEqual(self.recover(bus),[])
+        self.assertFalse(bus.sent)
+
+    def test_silent_bus_refuses_before_sending(self):
+        bus=SilentBus()
+        with self.assertRaises(ret.Refused) as caught:self.recover(bus)
+        self.assertIn('无反馈帧',str(caught.exception))
         self.assertFalse(bus.sent)
 
     def test_disabled_arm_is_enabled(self):
@@ -190,6 +211,7 @@ class ReturnTests(unittest.TestCase):
         saved=json.loads(next((root/'.offline/real17999').glob('return_inference_T_left/result.json')).read_text())
         self.assertTrue(saved['passed'])
         self.assertEqual(saved['gripper_home_mm'],.1)
+        self.assertEqual(saved['feedback_limit_tolerance_deg'],.8)
 
     def test_gripper_deviation_is_a_warning_not_a_failure(self):
         class WideGripper(FakeSession):
@@ -267,6 +289,89 @@ class ReturnTests(unittest.TestCase):
         self.assertEqual(frames[0][:4],b'\x00'*4)
         self.assertEqual(int.from_bytes(frames[0][4:6],'big'),1000)
         self.assertEqual(frames[0][6:],bytes((1,0)))
+
+    def test_return_takeover_reuses_last_command_without_outward_measurement_clamp(self):
+        root=self.root()
+        class OffsetSession(FakeSession):
+            def __init__(self,*args):
+                super().__init__(*args)
+                self.angles[2]=100.
+                self.angles[5]=65.4
+                self.max_tracking_error_deg=max(3.,.5*ret.PEAK_SPEED_DEG_S)
+                self.held=[]
+            def hold(self,cmd,seconds,phase):
+                super().hold(cmd,seconds,phase);self.held.append((dict(cmd),phase))
+            def ramp(self,start,goal,phase):self.angles=dict(goal)
+        takeover={j:0. for j in range(1,7)};takeover.update({2:99.,5:62.3})
+        with patch.object(ret,'CanWriterLease',return_value=Mock()),\
+             contextlib.redirect_stdout(io.StringIO()):
+            result=ret.return_side('left','inference','ANCHOR',root=root,session_factory=OffsetSession,
+                ready=lambda port:None,takeover_target_deg=takeover)
+        self.assertTrue(result['passed'],result.get('error'))
+        self.assertEqual(result['joint_control_mode'],'high-follow')
+        self.assertEqual(result['peak_speed_deg_s'],15.)
+        self.assertEqual(result['duration_s'],12.5)
+        self.assertEqual(result['takeover_target_deg'],takeover)
+        self.assertAlmostEqual(result['tracking_error_limits_deg'][5],7.5)
+        self.assertEqual(FakeSession.instances[-1].held[0],(takeover,'原位接管'))
+
+    def test_cannot_enable_or_send_when_can_writer_lease_is_unavailable(self):
+        root=self.root();recover=Mock();lease=Mock()
+        lease.acquire.side_effect=OSError('被其他控制会话占用')
+        with patch.object(ret,'CanWriterLease',return_value=lease),\
+             contextlib.redirect_stdout(io.StringIO()):
+            result=ret.return_side('left','estop','LOCK',root=root,session_factory=FakeSession,
+                                   recover=recover)
+        self.assertFalse(result['passed'])
+        recover.assert_not_called()
+
+    def test_outside_feedback_start_is_clamped_inward_instead_of_refused(self):
+        root=self.root()
+        class OutsideSession(FakeSession):
+            def __init__(self,*args):
+                super().__init__(*args);self.angles[5]=70.265
+                self.home_gripper=Mock();self.held=[]
+            def hold(self,cmd,seconds,phase):
+                super().hold(cmd,seconds,phase);self.held.append((dict(cmd),phase))
+            def ramp(self,start,goal,phase):self.angles=dict(goal)
+        result=self.run_side(OutsideSession,root)
+        self.assertTrue(result['passed'],result.get('error'))
+        self.assertAlmostEqual(result['start_limit_clamp_deg'][5],.265)
+        self.assertAlmostEqual(result['takeover_target_deg'][5],70.)
+        self.assertEqual(result['feedback_limit_tolerance_deg'],.8)
+        arm=FakeSession.instances[-1]
+        arm.home_gripper.assert_called_once_with()
+        self.assertAlmostEqual(arm.held[0][0][5],70.)
+        self.assertTrue(any(cid!=0x472 for cid,_ in arm.sent))
+
+    def test_large_outside_start_widens_feedback_and_tracking_tolerance(self):
+        root=self.root()
+        class FarOutsideSession(FakeSession):
+            def __init__(self,*args):
+                super().__init__(*args);self.angles[5]=80.
+                self.max_tracking_error_deg=7.5
+            def ramp(self,start,goal,phase):self.angles=dict(goal)
+        result=self.run_side(FarOutsideSession,root)
+        self.assertTrue(result['passed'],result.get('error'))
+        self.assertAlmostEqual(result['start_limit_clamp_deg'][5],10.)
+        self.assertAlmostEqual(result['takeover_target_deg'][5],70.)
+        self.assertAlmostEqual(result['feedback_limit_tolerance_deg'],10.)
+        self.assertAlmostEqual(result['tracking_error_limits_deg'][5],10.2)
+
+    def test_joint5_takeover_accepts_observed_bias_but_refuses_above_five_degrees(self):
+        class BiasedSession(FakeSession):
+            def __init__(self,*args):
+                super().__init__(*args);self.angles[5]=65.;self.max_tracking_error_deg=7.5
+            def ramp(self,start,goal,phase):self.angles=dict(goal)
+        for difference,accepted in ((4.265,True),(5.,True),(5.001,False)):
+            with self.subTest(difference=difference):
+                root=self.root();takeover={j:0. for j in range(1,7)};takeover[5]=65.-difference
+                with patch.object(ret,'CanWriterLease',return_value=Mock()),\
+                     contextlib.redirect_stdout(io.StringIO()):
+                    result=ret.return_side('left','inference','BIAS',root=root,session_factory=BiasedSession,
+                        ready=lambda port:None,takeover_target_deg=takeover)
+                self.assertEqual(result['passed'],accepted,result.get('error'))
+                if not accepted:self.assertIn('超过 5°',result['error'])
 
 
 if __name__=='__main__':unittest.main()
