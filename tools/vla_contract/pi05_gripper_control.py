@@ -66,6 +66,7 @@ class MeasuredEffortControl:
         self.outputs=list(self.fixed.effort_nm);self.last=[None,None];self.errors=[0.,0.]
         self.direction_bad_since=[None,None]
         self.last_direction=[None,None]
+        self.opening_start=[None,None]
         self.contact=None;self.contact_path=None;self.contact_sha=None
         if contact_profile is not None:
             from pi05_gripper_contact import load_profile, ContactPositionAssist
@@ -85,7 +86,7 @@ class MeasuredEffortControl:
 
     def command(self, raw_position_m, arm_index, *, target_effort_nm=None, actual_effort_nm=None,
                 actual_position_m=None, status=None, now=None, execution_dt=None, freeze=False, effort_cap_nm=None,
-                rebase_on_change=False):
+                rebase_on_change=False, start_opening=False, maintain_close_drive=False):
         if arm_index not in (0,1):
             raise ValueError('夹爪索引须为 0（left）或 1（right）')
         now=time.monotonic() if now is None else now
@@ -107,7 +108,7 @@ class MeasuredEffortControl:
         position_dt=dt if execution_dt is None else execution_dt
         if not math.isfinite(position_dt) or not 0<position_dt<=.04:
             if self.contact is not None:raise ValueError('接触位置补偿须使用执行器同一限幅周期，且不超过40 ms')
-        closing=self.signs[arm_index]*target_effort_nm>=0
+        closing=bool(self.signs[arm_index]*target_effort_nm>=0)
         direction=self.signs[arm_index] if closing else -self.signs[arm_index]
         # 与实际发送的量化、限幅 CAN 开口完全一致，不能拿模型 raw 坐标直接比较。
         command_position_m=gripper_command_counts(raw_position_m,arm_index)*1e-6
@@ -131,17 +132,28 @@ class MeasuredEffortControl:
             direction_seconds=now-self.direction_bad_since[arm_index]
         else:self.direction_bad_since[arm_index]=None
         # 保持后或切换方向时，旧误差的符号基准已经失效。保留真实输出和变化率约束。
-        rebased = rebase_on_change and not freeze and self.last_direction[arm_index] != direction
-        self.last_direction[arm_index] = None if freeze else direction
+        # 首次开爪从实际已发驱动平滑接入，启动期不把闭合端负载误差带入开爪。
+        # 不提高限额，不在确认停滞后补偿。启动窗口只允许进入一次。
+        if start_opening and self.opening_start[arm_index] is None:
+            self.opening_start[arm_index] = now
+        starting = start_opening and not freeze and now-self.opening_start[arm_index] < .3
+        rebased = starting or rebase_on_change and not freeze and self.last_direction[arm_index] != direction
+        self.last_direction[arm_index] = None if freeze or starting else direction
         if rebased:
             self.errors[arm_index] = error
+        # 仅在放盒空闭合的反馈领先边界保留已发驱动。负载超过局部上限时允许 PI 降额。
+        hold_drive = bool(maintain_close_drive and arm_index == 1 and effort_cap_nm is not None
+                          and not freeze and closing and target > 0 and gap < 0 and 0 <= measured <= cap)
         if freeze:
             # 夹持保持期间只推进时间戳，不更新 PI 输出和积分误差；
             # 上层已锁定位置目标，载荷仍按下一条指令的开口编码。
             self.last[arm_index]=now
         else:
             # 误差继续参与有界 PI；按用户要求不设置误差幅度或持续时间停机门槛。
-            delta=self.kp*(error-self.errors[arm_index])+self.ki*error*dt
+            delta=(cap-self.outputs[arm_index] if starting else
+                   self.kp*(error-self.errors[arm_index])+self.ki*error*dt)
+            if hold_drive:
+                delta = max(0., delta)
             delta=max(-self.slew*dt,min(self.slew*dt,delta))
             # 增量 PI 存储受限输出，饱和时不会积累不可见的积分量。
             output=max(0.,min(cap,self.outputs[arm_index]+delta))
@@ -149,7 +161,7 @@ class MeasuredEffortControl:
         self.outputs[arm_index] = min(self.outputs[arm_index], cap)
         encoded=GripperControl(tuple(self.outputs))
         payload,record=encoded.command(corrected_raw_position_m,arm_index,freeze=freeze)
-        record.update(pi_rebased=rebased,target_measured_effort_nm=target_effort_nm,actual_measured_effort_nm=actual_effort_nm,
+        record.update(pi_rebased=bool(rebased),opening_start_control=bool(starting),empty_close_drive_held=hold_drive,target_measured_effort_nm=target_effort_nm,actual_measured_effort_nm=actual_effort_nm,
                       closing_sign=self.signs[arm_index],tracking_error_nm=error,
                       tracking_error_abs_nm=abs(error),
                       model_raw_position_m=raw_position_m,actual_position_m=actual_position_m,

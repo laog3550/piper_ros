@@ -31,7 +31,7 @@ from pi05_grasp_flow import add_grasp_flow_arguments,grasp_flow_from_args
 from pi05_support_hold import SupportArmHold
 from pi05_support_target import GoalSupportArmHold
 from pi05_flow_progress import FlowProgress
-from pi05_transport_grip import TransportGripHold,ApproachSettleGate
+from pi05_transport_grip import TransportGripHold,grasp_intent,limit_grasp_opening
 from pi05_arm_sequence import ArmSequence
 from pi05_chunk_guard import (Limiter,validate,gripper_command_counts,JOINTS,RAW_CLOSED,
                              EXECUTION_MODES,execution_actions,validate_execution_packet,
@@ -120,7 +120,7 @@ def main():
             'status':'preparing','motion_cycles':0,'execution_mode':args.execution_mode,'guard':guard,'guard_sha256':guard_sha,
             'gripper_control':gripper_control.metadata()}
     current=None;right_hold=None;right_hold_effort=None;actual_samples=[];right_command_counts=set();journal=None
-    stage_hold=None;return_hold=None;arm_sequence=None;grasp_approach_gate=None
+    stage_hold=None;return_hold=None;arm_sequence=None
     progress=FlowProgress(grasp_flow.progress) if grasp_flow is not None and grasp_flow.progress else None
     sequence_enabled=bool(grasp_flow is not None and grasp_flow.sequence_config is not None
                           and grasp_flow.sequence_config['settings']['enabled'])
@@ -218,6 +218,11 @@ def main():
                 target_effort_nm=state[14+index] if gripper_control.measured else None,
                 actual_effort_nm=arm.gripper_effort_nm,actual_position_m=arm.gripper,status=arm.gripper_status,
                 execution_dt=control_dt,freeze=frozen,rebase_on_change=progress is not None,
+                start_opening=bool(progress and index==1 and arm_sequence.phase=='right_lift'
+                    and transport_grip.phase in ('await_open','await_contact') and not frozen
+                    and gripper_command_counts(state[13],1)>=5000 and state[13]-RAW_CLOSED[1]>arm.gripper),
+                maintain_close_drive=bool(temporary_cap is not None and not frozen
+                    and transport_grip.at_empty_close_lead_limit(state[offset+6], arm.gripper)),
                 effort_cap_nm=temporary_cap)
             gripper_command.update(support_hold_frozen=support_frozen,transport_grip_frozen=transport_frozen,
                                    phase_hold_frozen=phase_frozen,
@@ -367,11 +372,6 @@ def main():
             arm_sequence=ArmSequence(grasp_flow.sequence_config,limiter.position,
                 np.maximum(limiter.command_lower,limiter.initial[joint_indices]-limiter.radius[joint_indices]),
                 np.minimum(limiter.command_upper,limiter.initial[joint_indices]+limiter.radius[joint_indices]))
-            grasp_approach_gate=ApproachSettleGate(
-                preopen_mm=grasp_flow.progress['preopen_mm'] if progress else None,
-                closing_sign=transport_grip.sign,
-                travel_mm=transport_grip.settings['closing_travel_mm'],
-                min_open_mm=transport_grip.settings['arm_opening_mm'] if transport_grip is not None else 5.)
             result['arm_sequence']=dict(grasp_flow.settings['arm_sequence'])
         if not sequence_enabled and grasp_flow is not None and grasp_flow.settings.get('hold_inactive_arm_until_released'):
             # 锁定经过指令限位投影后的起始目标；后续观测不能改写它。
@@ -486,6 +486,7 @@ def main():
                     transition_weight=max(transition_weight,curve.weight(now_mono))
             control_dt=min(.04,max(.001,dt))
             guarded_arm=None
+            right_intent=False
             grasp_phase_changed=False
             if grasp_flow is not None:
                 failure_sample={'model_desired':model_desired.tolist(),'actual':actual.tolist(),'feedback':feedback,
@@ -493,9 +494,12 @@ def main():
                                 'minimum_command_mm':grasp_flow.v['min_command_mm']}
                 if progress:
                     progress.check(now_mono,actual,limiter.position,feedback,arm_sequence,grasp_flow,transport_grip)
+                # 首个 100 ms 的插值含观测负载。新块确认按首个模型点，避免每次被观测重置。
+                left_intent=(actions[0] if progress and elapsed<.1 and grasp_flow.phase=='await_closing'
+                             else model_desired)
                 desired,grasp_record=grasp_flow.step(desired,actual,limiter.position,feedback,
                     previous_can_mm=gripper_control.contact.previous[grasp_flow.arm],
-                    now=now_mono,dt=control_dt,model_intent=model_desired)
+                    now=now_mono,dt=control_dt,model_intent=left_intent,sequence=sequence)
                 if grasp_flow.blocks_motion and not paused:
                     frozen_elapsed=elapsed;frozen_model=model_desired.copy()
                 if grasp_flow.phase!=last_grasp_phase:
@@ -541,33 +545,30 @@ def main():
                 release_allowed=(not isinstance(support_hold,GoalSupportArmHold) or support_hold.allows_gripper_release)
                 if arm_sequence is not None:release_allowed=arm_sequence.allows_gripper_release
                 was_settling=transport_grip.phase=='settling'
-                close_after_release = bool(
-                    arm_sequence is not None and arm_sequence.phase == 'right_place'
-                    and arm_sequence.release_retreat_enabled and transport_grip.release_completed
-                    and (transport_grip.closes_from_model or arm_sequence.allows_empty_close)
-                    and arm_sequence.retreat_is_clear(actual, limiter.position))
-                model_close_target=model_desired[transport_grip.indices]
-                if close_after_release and transport_grip.closes_from_model and transport_grip.phase=='released_hold':
-                    # 异步刷新下每个新块近端常重复当前开口，远端才给出闭爪目标；
-                    # 取连续预测确认的闭爪意图并在进入空爪闭合时锁存。
-                    model_close_target=transport_grip.model_empty_goal(actions)
+                close_after_release = bool(arm_sequence is not None and arm_sequence.model_place_enabled
+                    and arm_sequence.phase == 'right_place' and transport_grip.release_completed)
+                monitoring = (arm_sequence is not None and arm_sequence.phase=='right_lift'
+                              and transport_grip.phase in ('await_open','await_contact'))
+                if monitoring:
+                    peak=max(transport_grip.peak_opening_mm,feedback[1]['position_m']*1000)
+                    right_intent=grasp_intent(actions,elapsed,model_desired,peak,
+                                              transport_grip.settings,transport_grip.sign)
                 transport_event=transport_grip.update(now=now_mono,command=limiter.position,
                     # 释放意图取新块首个预测步；观测到首步的插值每次会从实测
                     # 夹持负载重新起步，不能用它反复清空持续释放的确认计时。
-                    feedback=feedback,model=actions[0],sequence=sequence,allow_release=release_allowed,
+                    feedback=feedback,model=model_desired if monitoring or close_after_release else actions[0],sequence=sequence,allow_release=release_allowed,
                     allow_acquisition_hold=arm_sequence is None or arm_sequence.phase=='right_lift',
                     hold_after_release=arm_sequence is not None and arm_sequence.phase in ('right_place','left_settle'),
                     close_after_release=close_after_release,
-                    allow_contact=not progress or arm_sequence.phase!='right_lift' or grasp_approach_gate.released,
-                    model_close_target=model_close_target)
-                if transport_event=='locked' and (was_settling or (progress and grasp_approach_gate.hold_at is not None)):
+                    allow_contact=not monitoring or right_intent)
+                if transport_event=='locked' and was_settling:
                     joints=np.arange(7,13)
                     curve=resume_arm(transport_grip,command_anchor_time,key=('transport_joints',1),indices=joints)
                     resumed=curve.apply(effective_motion(model_desired),now_mono)
                     desired=desired.copy();desired[joints]=resumed[joints]
                 if transport_event=='locked' and isinstance(support_hold,GoalSupportArmHold):
                     support_hold.reset_for_transport(now_mono)
-                if transport_event in ('locked','released_held','empty_close_started','empty_closed') and transition is not None and transition.offset is not None:
+                if transport_event in ('locked','released_held','post_release_follow_started','empty_close_started','empty_closed') and transition is not None and transition.offset is not None:
                     transition.offset[transport_grip.indices]=0.
                     transition.velocity_offset[transport_grip.indices]=0.
                 if transport_event=='release_committed' and support_hold is not None:
@@ -590,9 +591,7 @@ def main():
                 event=arm_sequence.update(now=now_mono,actual=actual,command=limiter.position,
                     model=actions[-1],sequence=sequence,banana_phase=grasp_flow.phase,
                     transport_active=transport_grip.blocks_handoff,handoff_model=actions[5],
-                    transport_confirmed=transport_grip.confirmed,transport_released=transport_grip.release_completed,
-                    transport_empty_closed=transport_grip.empty_closed,
-                    right_end_pose=arms[1].get_end_pose() if arm_sequence.release_retreat_enabled and arm_sequence.phase == 'right_place' else None)
+                    transport_confirmed=transport_grip.confirmed,transport_released=transport_grip.release_completed)
                 if event=='handoff':
                     # 交接时从上一条实际下发指令、零保持速度重新接入，避免模型噪声跳变。
                     begin_transition(command_anchor_time)
@@ -604,37 +603,18 @@ def main():
             if isinstance(support_hold,GoalSupportArmHold) and support_hold.phase=='reaching':
                 guided=support_goal_transition.apply(support_hold.target,now_mono)
                 desired=desired.copy();desired[support_hold.joints]=guided[support_hold.joints]
-            if arm_sequence is not None:
-                desired=arm_sequence.guard_retreat(desired,limiter.position)
             if progress:
-                desired,guarded_arm=progress.guard_start(desired,limiter.position,actual,
-                    arm_sequence.phase,grasp_flow.phase,transport_grip.phase)
                 grasp_record['progress']=progress.record
-            if grasp_approach_gate is not None:
-                gate_active=(arm_sequence.phase=='right_lift' and transport_grip is not None
-                             and transport_grip.phase in ('await_open','await_contact'))
-                was_approach_hold=grasp_approach_gate.hold_at is not None
-                if not grasp_approach_gate.update(now=now_mono,actual=actual,command=limiter.position,
-                        desired=desired,active=gate_active,model=actions[0] if elapsed<.1 else model_desired,
-                        actions=actions,elapsed=elapsed,sequence=sequence):
-                    desired=desired.copy()
-                    desired[transport_grip.pos]=limiter.position[transport_grip.pos]
-                    if progress:
-                        desired[transport_grip.effort]=limiter.position[transport_grip.effort]
-                        guarded_arm=transport_grip.arm
-                else:
-                    desired=grasp_approach_gate.limit_opening(desired)
-                if grasp_approach_gate.hold_at is not None:
-                    desired=desired.copy()
-                    desired[7:13]=limiter.position[7:13]
-                elif gate_active and was_approach_hold and transition is not None:
-                    # 模型撤回夹取意图时，从最后保持位置平滑恢复关节，夹爪仍遵从本周期门禁。
-                    joints=np.arange(7,13)
-                    curve=resume_arm(transport_grip,command_anchor_time,key=('transport_joints',1),indices=joints)
-                    desired=desired.copy()
-                    desired[joints]=curve.apply(effective_motion(model_desired),now_mono)[joints]
-                if grasp_record is not None:
-                    grasp_record['right_approach_gate']=grasp_approach_gate.record()
+            if (arm_sequence is not None and arm_sequence.phase=='right_lift'
+                    and transport_grip.phase in ('await_open','await_contact')):
+                before=desired
+                desired=limit_grasp_opening(before,limiter.position,model_desired,
+                    peak_mm=transport_grip.peak_opening_mm,intent=right_intent,
+                    travel_mm=transport_grip.settings['closing_travel_mm'],closing_sign=transport_grip.sign)
+                grasp_record['right_grasp']={'model_closing_intent':right_intent,
+                    'opening_limited':desired is not before,
+                    'model_opening_mm':gripper_command_counts(model_desired[13],1)/1000,
+                    'measured_open_ready':transport_grip.peak_opening_mm>=transport_grip.settings['arm_opening_mm']}
             if stage_hold is not None and grasp_record is not None:
                 grasp_record.update(idle_arm_side=stage_hold.side,idle_arm_held=stage_hold.active)
             if return_hold is not None and grasp_record is not None:
@@ -660,16 +640,6 @@ def main():
             if transport_grip is not None and transport_grip.active:
                 # 复写已经下发的锁存目标；接触验证期包含右臂关节，夹稳后只保持夹爪。
                 applied=transport_grip.apply(applied);limiter.position[:]=applied
-            if (arm_sequence is not None and arm_sequence.phase == 'right_place'
-                    and transport_grip.closes_from_model
-                    and transport_grip.phase in ('empty_closing', 'empty_closed')
-                    and not arm_sequence.retreat_is_clear(actual, applied)):
-                if not progress or not arm_sequence.retreat_is_clear(actual,previous_command):
-                    raise Refused('放盒后本周期右臂指令退出距离不足，停止空爪闭合与交接')
-                # 分轴限速后的候选可落回边界内。仅在实际和上一条指令仍达标时保留原关节位置。
-                applied[7:13]=previous_command[7:13]
-                limiter.position[:]=applied
-                grasp_record['progress']['retreat_command_held']=True
             last_command_velocity=(applied-previous_command)/max(.001,dt)
             timing.mark('can_send')
             gripper_commands=command(applied,min(.04,max(.001,dt)),guarded_arm)
@@ -708,8 +678,6 @@ def main():
             raise Refused('本次时长结束时夹爪释放执行窗口尚未结束，不继续发送动作')
         if transport_grip is not None and transport_grip.phase=='releasing':
             raise Refused('本次时长结束时右夹爪释放窗口尚未完成，不继续发送动作')
-        if transport_grip is not None and transport_grip.phase == 'empty_closing':
-            raise Refused('本次时长结束时右爪空爪闭合尚未实测确认，尚未放行交接')
         if transport_grip is not None and (transport_grip.phase=='release_finishing'
                 or transport_grip.phase=='released_hold' and not transport_grip.release_completed):
             raise Refused('本次时长结束时右爪仍在实测释放确认中，尚未放行交接')

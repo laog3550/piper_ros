@@ -59,14 +59,28 @@ class RightBoxOpeningTests(unittest.TestCase):
         report = self.report(samples)
         self.assertAlmostEqual(report['first_stall']['detected_s'], .32)
         self.assertAlmostEqual(report['first_stall']['feedback_mm'], 4.7)
-        self.assertEqual(report['first_50mm_command']['drive_nm'], .36)
-        self.assertIsNone(report['first_50mm_feedback_s'])
+        self.assertEqual(report['first_open_command']['drive_nm'], .36)
+        self.assertIsNone(report['first_open_feedback_s'])
 
-    def test_delayed_motion_above_five_mm_then_recovers(self):
+    def test_opening_above_five_mm_can_still_stall(self):
         samples = [self.sample(i, 5.8, phase='await_contact') for i in range(21)]
         report = self.report(samples + [self.sample(21, 51.)])
         self.assertAlmostEqual(report['first_stall']['feedback_mm'], 5.8)
-        self.assertAlmostEqual(report['first_50mm_feedback_s'], .42)
+        self.assertAlmostEqual(report['first_open_feedback_s'], 0.)
+
+    def test_summary_separates_open_monitor_and_empty_close(self):
+        rows=[self.sample(i,opening=4.7 if i<2 else 18.,command=24.) for i in range(6)]
+        rows[0]['gripper_command'][1]['opening_start_control']=True
+        rows[2]['grasp_flow']['right_grasp']={'model_closing_intent':True}
+        rows[2]['grasp_flow']['transport_grip'].update(phase='await_contact',contact_monitoring=True)
+        rows[3]['grasp_flow']['transport_grip']['phase']='released_hold'
+        rows[4]['grasp_flow']['transport_grip']['phase']='empty_closing'
+        result=summarize_coordination(rows,{'effort_nm':[1.,1.]})
+        opening=result['right_box_opening']
+        self.assertEqual(opening['opening_start_cycles'],1)
+        self.assertEqual(opening['first_contact_monitor_s'],.04)
+        self.assertEqual(opening['peak_feedback_mm'],18.)
+        self.assertAlmostEqual(result['release_to_empty_close_s'],.02)
 
     def test_progress_or_small_gap_not_stalled(self):
         self.assertIsNone(self.report([self.sample(i, 3+i) for i in range(50)])['first_stall'])

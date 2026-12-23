@@ -7,7 +7,6 @@ import unittest
 import numpy as np
 
 from pi05_arm_sequence import ArmSequence, ROLES, load_settings
-from pi05_pregrasp_motion import flange_transform
 
 
 def production_settings():
@@ -17,8 +16,7 @@ def production_settings():
 
 def synthetic_config():
     cfg = production_settings()['arm_sequence']
-    for key in ('entry_mode', 'release_retreat_mm', 'kinematics_evidence'):
-        cfg['place_handoff_settle'].pop(key, None)  # 保留旧参考入口回归，退出入口另有独立用例。
+    cfg['place_handoff_settle'].pop('entry_mode',None)  # 独立回归参考区域入口。
     refs = {}
     for role, angle in zip(ROLES, (.3, .5, .7, .9, 1., 1.1, 0., 0.)):
         refs[role] = [{'episode_id': 'train-example', 'joint_pose_rad': [angle, 0., 0., 0., 0., 0.]}]
@@ -36,8 +34,7 @@ class SequenceTests(unittest.TestCase):
         self.banana = 'released'
         self.contact = False
 
-    def tick(self, *, model=None, fresh=True, follow=True, released=None, handoff_model=None, desired_model=None,
-             empty_closed=False):
+    def tick(self, *, model=None, fresh=True, follow=True, released=None, handoff_model=None, desired_model=None):
         self.now += .02
         if fresh:
             self.sequence += 1
@@ -57,9 +54,7 @@ class SequenceTests(unittest.TestCase):
                     model[(1-arm)*7] = next_goal
         event = self.seq.update(now=self.now, actual=self.actual, command=self.command,
             model=model, sequence=self.sequence, banana_phase=self.banana, transport_active=self.contact,
-            transport_released=not self.contact if released is None else released,handoff_model=handoff_model,
-            transport_empty_closed=empty_closed,
-            right_end_pose=np.r_[flange_transform(self.actual[7:13])[:3, 3], 0., 0., 0.])
+            transport_released=not self.contact if released is None else released,handoff_model=handoff_model)
         desired = self.seq.guide(model if desired_model is None else desired_model, self.command, .02)
         self.command = self.seq.apply(desired)
         if follow:
@@ -410,7 +405,7 @@ class SequenceTests(unittest.TestCase):
         if retreat:
             self.command[7:13] = self.actual[7:13] = np.deg2rad([6.8, 105.7, -91.3, 4.4, 65., -25.8])
 
-    def test_release_retreat_latches_natural_pose_without_historical_joint_match_and_waits_for_empty_close(self):
+    def test_model_release_latches_natural_pose_without_historical_joint_match_and_hands_off_with_open_gripper(self):
         self.prepare_natural_place()
         for i in range(80):
             model = self.command.copy();model[0] = 1.
@@ -426,29 +421,23 @@ class SequenceTests(unittest.TestCase):
             model = self.command.copy();model[0] = 1.;model[7:13] += .01
             self.tick(model=model, released=True)
             np.testing.assert_array_equal(self.command[7:13], target[7:13])
-        self.assertEqual(self.seq.phase, 'right_place')
-        self.assertEqual(self.seq.waiting_for, 'right_empty_close')
-        self.command[13], self.command[15] = -.0011 + .0008, -.04
-        self.actual = self.command.copy()
-        model = self.command.copy();model[0] = 1.
-        self.tick(model=model, released=True, empty_closed=True)
         self.assertEqual(self.seq.phase, 'left_settle')
         self.assertTrue(self.seq.gripper_frozen(1))
         right = self.command[self.seq.indices(1)].copy()
-        self.tick(model=model, released=True, empty_closed=True)
+        self.tick(model=model, released=True)
         np.testing.assert_array_equal(self.command[self.seq.indices(1)], right)
 
-    def test_natural_place_requires_actual_release_retreat_and_next_intent(self):
+    def test_natural_place_requires_actual_release_and_next_intent(self):
         self.prepare_natural_place(retreat=False)
         for _ in range(35):
             model = self.command.copy();model[0] = 1.
             self.tick(model=model, released=False)
         self.assertEqual(self.seq.waiting_for, 'right_gripper_unload')
+        self.assertFalse(self.seq.allows_empty_close)
         for _ in range(35):
             model = self.command.copy();model[0] = 1.
             self.tick(model=model, released=True)
-        self.assertEqual(self.seq.waiting_for, 'right_release_retreat')
-        self.assertFalse(self.seq.allows_empty_close)
+        self.assertEqual(self.seq.phase, 'left_settle')
         self.prepare_natural_place()
         for _ in range(35):self.tick(model=self.command.copy(), released=True)
         self.assertIsNone(self.seq.pending_handoff_at)
@@ -457,39 +446,16 @@ class SequenceTests(unittest.TestCase):
             self.tick(model=model, fresh=False, released=True)
         self.assertIsNone(self.seq.pending_handoff_at)
 
-    def test_natural_place_refuses_missing_end_pose_and_lost_clearance(self):
-        self.prepare_natural_place()
-        with self.assertRaisesRegex(ValueError, '正解与新鲜右臂末端反馈'):
-            self.seq.update(now=self.now+.02, actual=self.actual, command=self.command,
-                model=self.command, sequence=self.sequence+1, banana_phase='released',
-                transport_active=False, transport_released=True)
-        self.prepare_natural_place()
-        for i in range(60):
-            model=self.command.copy();model[0]=1.
-            self.tick(model=model, released=True, fresh=i%7==0)
-            if self.seq.pending_handoff_at is not None:break
-        self.assertIsNotNone(self.seq.pending_handoff_at)
-        self.actual[7:13]=np.deg2rad([28.515,123.289,-102.480,12.076,58.217,-50.624])
-        with self.assertRaisesRegex(ValueError,'退出距离不足'):
-            self.tick(model=self.command.copy(),released=True,follow=False)
+    def test_natural_place_requires_model_convergence_even_when_released(self):
+        self.prepare_natural_place(retreat=False)
+        fixed=self.command.copy()
+        for _ in range(40):
+            model=fixed.copy();model[0]=1.;model[7]+=.5
+            self.tick(model=model,desired_model=fixed,released=True)
+        self.assertIsNone(self.seq.pending_handoff_at)
+        self.assertEqual(self.seq.phase,'right_place')
 
-    def test_retreat_guard_blocks_inward_model_target_and_allows_outward(self):
-        self.prepare_natural_place()
-        for i in range(60):
-            model=self.command.copy();model[0]=1.
-            self.tick(model=model,released=True,fresh=i%7==0)
-            if self.seq.pending_handoff_at is not None:break
-        self.assertTrue(self.seq.natural_place_goal)
-        held=self.command[7:13].copy()
-        inward=self.command.copy();inward[0]=1.
-        inward[7:13]=np.deg2rad([28.515,123.289,-102.480,12.076,58.217,-50.624])
-        guarded=self.seq.guard_retreat(inward,self.command)
-        np.testing.assert_array_equal(guarded[7:13],held)
-        outward=self.command.copy();outward[7]-=np.deg2rad(11.5)
-        allowed=self.seq.guard_retreat(outward,self.command)
-        np.testing.assert_array_equal(allowed[7:13],outward[7:13])
-
-    def test_natural_place_configuration_requires_kinematics_and_empty_close(self):
+    def test_natural_place_configuration_rejects_old_distance_and_requires_empty_close(self):
         for field, value in [('release_retreat_mm', 99.), ('kinematics_evidence', {}),
                              ('verify_tracking_after_hold', False), ('entry_mode', 'unknown')]:
             settings=production_settings();settings['arm_sequence']['place_handoff_settle'][field]=value

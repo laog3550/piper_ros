@@ -93,7 +93,7 @@ def read_grasp_progress(path,now_monotonic_ns=None):
         progress=json.loads(path.read_text())
         now=time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns
         age=(now-progress['updated_monotonic_ns'])/1e6
-        keys=('phase','message','progress','right_approach_gate','trim_active','release_feedback_verified','idle_arm_side','idle_arm_held','return_hold_phase','return_hold_side','transport_grip','support_hold','arm_sequence',
+        keys=('phase','message','progress','right_grasp','closing_intent_chunks','closing_intent_min_chunks','trim_active','release_feedback_verified','idle_arm_side','idle_arm_held','return_hold_phase','return_hold_side','transport_grip','support_hold','arm_sequence',
               'closing_takeover_ready','closing_start_command_mm','closing_min_command_mm',
               'command_can_mm','feedback_can_mm','feedback_effort_nm',
               'model_target_effort_nm','model_effort_overshoot_ignored','effective_effort_limit_nm',

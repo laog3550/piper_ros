@@ -8,7 +8,7 @@ import numpy as np
 from pi05_chunk_guard import RAW_CLOSED
 from pi05_chunk_guard import Limiter, gripper_command_counts
 from pi05_gripper_control import MeasuredEffortControl
-from pi05_transport_grip import ApproachSettleGate, TransportGripHold, TransportGripRefused, validate_settings
+from pi05_transport_grip import TransportGripHold, TransportGripRefused, validate_settings
 
 
 def settings(**changes):
@@ -37,7 +37,7 @@ class TransportGripTests(unittest.TestCase):
         self.sequence = 0
 
     def tick(self, *, command=None, model=None, fb=None, advance_sequence=True, allow_release=True, acquisition=True,
-             hold_release=False, close_release=False, model_close_target=None):
+             hold_release=False, close_release=False):
         self.now += .02
         if advance_sequence:
             self.sequence += 1
@@ -45,8 +45,7 @@ class TransportGripTests(unittest.TestCase):
                                 feedback=feedback() if fb is None else fb,
                                 model=state() if model is None else model, sequence=self.sequence,
                                 allow_release=allow_release,allow_acquisition_hold=acquisition,
-                                hold_after_release=hold_release,close_after_release=close_release,
-                                model_close_target=model_close_target)
+                                hold_after_release=hold_release,close_after_release=close_release)
 
     def latch(self):
         self.tick(command=state(40., .1), model=state(40., .1), fb=feedback(40., .1))
@@ -480,70 +479,54 @@ class TransportGripTests(unittest.TestCase):
         self.assertEqual(self.tick(command=limiter.position,fb=feedback(.8,-.05)),'release_hold_resumed')
         self.assertFalse(self.hold.active);self.assertIsNone(self.hold.empty_effort_cap_nm)
 
-    def test_model_empty_close_latches_horizon_target_and_ignores_open_refresh_or_moving_load(self):
-        self.hold=TransportGripHold(settings(),closing_sign=-1);self.now=0.;self.sequence=0
-        target=self.open_hold()
-        close_target=state(60.,-.05);close_target[13]=.0014+RAW_CLOSED[1];close_target[15]=-.2
-        close_target=close_target[self.hold.indices]
-        event=None
-        for _ in range(30):
-            command=state(30.,.1)
-            fb=feedback(30.,.05);fb[1]['source_monotonic_ns']=round((self.now+.019)*1e9)
-            event=self.tick(command=command,model=state(30.,.1),fb=fb,hold_release=True,close_release=True,
-                            model_close_target=close_target)
-            if event=='empty_close_started':break
-        self.assertEqual(event,'empty_close_started')
-        limiter=Limiter(state(30.,.1),joint_excursion_deg=180.,gripper_velocity_mm_s=150.,gripper_excursion_mm=100.)
-        last=30.;closed=False
-        for _ in range(200):
-            command=limiter.position.copy()
-            opening=gripper_command_counts(command[13],1)/1000
-            effort=-.18 if opening>=2. else -.05
-            fb=feedback(opening,effort);fb[1]['source_monotonic_ns']=round((self.now+.019)*1e9)
-            # 后续块把近端目标刷新为张开60 mm，但锁存的闭爪目标必须保持。
-            self.tick(command=command,model=state(60.,-.05),fb=fb,hold_release=True,close_release=True,
-                      model_close_target=state(60.,-.05)[self.hold.indices])
-            applied=limiter.step(self.hold.apply(state(60.,-.05)),.02)
-            if self.hold.active:applied=self.hold.apply(applied);limiter.position[:]=applied
-            position=gripper_command_counts(applied[13],1)/1000
-            self.assertLessEqual(position,last+1e-9);last=position
-            if self.hold.empty_closed:closed=True;break
-        self.assertTrue(closed)
-        record=self.hold.record()
-        self.assertAlmostEqual(record['empty_close_target_opening_mm'],1.4)
-        self.assertAlmostEqual(record['empty_close_target_effort_nm'],-.2)
+    def test_model_empty_close_tracks_current_position_and_effort_in_both_directions(self):
+        self.hold = TransportGripHold(settings(), closing_sign=-1)
+        command = self.open_hold()
+        for mm, effort, expected in [(24., -.15, 29.), (18., -.08, 28.), (45., .04, 29.)]:
+            opening = gripper_command_counts(command[13], 1) / 1000
+            fb = feedback(opening, .05)
+            fb[1]['source_monotonic_ns'] = round((self.now + .019) * 1e9)
+            self.tick(command=command, model=state(mm, effort), fb=fb, hold_release=True,
+                      close_release=True)
+            command = self.hold.apply(command)
+            self.assertAlmostEqual(gripper_command_counts(command[13], 1)/1000, expected)
+            self.assertAlmostEqual(command[15], effort)
+            self.assertAlmostEqual(self.hold.record()['empty_close_target_opening_mm'], mm)
+            self.assertEqual(self.hold.empty_effort_cap_nm, .2)
 
-    def test_empty_close_refuses_contact_lost_clearance_stale_feedback_or_missing_release(self):
+    def test_empty_close_refuses_lost_stage_stale_feedback_or_missing_release(self):
         with self.assertRaisesRegex(TransportGripRefused,'尚未实测释放'):
             self.tick(close_release=True)
-        for fault,reason in [('contact','空爪闭合带载停滞'),('clearance','退出或关节保持条件消失'),
+        for fault,reason in [('clearance','释放或阶段条件消失'),
                              ('stale','时间戳')]:
             self.setUp();command=self.open_hold();self.close_tick(command,effort=.1)
             with self.subTest(fault=fault),self.assertRaisesRegex(TransportGripRefused,reason):
                 for _ in range(20):
-                    self.close_tick(state(9.,-.04),opening=10.,effort=-.3 if fault=='contact' else -.05,
+                    self.close_tick(state(9.,-.04),opening=10.,effort=-.05,
                                     fresh=fault!='stale',close=fault!='clearance')
             self.assertFalse(self.hold.confirmed)
 
-    def test_empty_close_lag_bounds_lead_and_still_refuses_stall(self):
-        command=self.open_hold()
-        self.close_tick(command,effort=.1)
-        with self.assertRaisesRegex(TransportGripRefused,'带载停滞'):
-            for _ in range(24):
-                desired=self.hold.apply(command)
-                mm=gripper_command_counts(desired[13],1)/1000
-                self.assertGreaterEqual(mm,30.-self.hold.settings['post_release_hold']['empty_close']['speed_mm_s']*.1)
-                self.assertLessEqual(mm,gripper_command_counts(command[13],1)/1000)
-                command=desired
-                self.close_tick(command,opening=30.,effort=-.209)
-        self.assertFalse(self.hold.empty_closed)
+    def test_empty_close_continues_with_bounded_lead_under_sustained_load(self):
+        command = self.open_hold()
+        self.close_tick(command, effort=.1)
+        for _ in range(30):
+            desired = self.hold.apply(command)
+            opening = gripper_command_counts(desired[13], 1) / 1000
+            self.assertGreaterEqual(opening, 25.)  # 实测 30 mm，最多领先 5 mm
+            self.assertLessEqual(opening, gripper_command_counts(command[13], 1) / 1000)
+            command = desired
+            self.close_tick(command, opening=30., effort=-.211)
+            self.assertEqual(self.hold.phase, 'empty_closing')
+            self.assertEqual(self.hold.empty_effort_cap_nm, .2)
 
-    def test_empty_close_needs_actual_unloaded_closed_feedback_and_times_out(self):
+    def test_empty_close_does_not_time_out_or_claim_closed_without_feedback(self):
         for opening,effort in [(30.,-.05),(.8,-.3)]:
             self.setUp();command=self.open_hold();self.close_tick(command,effort=.1)
-            with self.subTest(opening=opening,effort=effort),self.assertRaisesRegex(TransportGripRefused,'空爪闭合未实测完成'):
-                for _ in range(160):self.close_tick(state(.8,-.04),opening=opening,effort=effort)
-            self.assertFalse(self.hold.empty_closed)
+            with self.subTest(opening=opening,effort=effort):
+                for _ in range(160):
+                    self.close_tick(state(.8,-.04),opening=opening,effort=effort)
+                self.assertEqual(self.hold.phase,'empty_closing')
+                self.assertFalse(self.hold.empty_closed)
 
     def test_empty_close_settings_cannot_raise_cap_or_call_a_loaded_gap_empty(self):
         for change in [{'effort_cap_nm':.5},{'opening_mm':2.},{'speed_mm_s':150.},{'timeout_seconds':10.},
@@ -592,46 +575,6 @@ class TransportGripTests(unittest.TestCase):
             self.assertTrue(self.hold.release_completed)
         with self.assertRaisesRegex(TransportGripRefused,'实测负载或位置持续异常'):
             for _ in range(20):self.tick(command=target,fb=feedback(30.,-.305),hold_release=True)
-
-
-class ApproachGateTests(unittest.TestCase):
-    @staticmethod
-    def tick(gate, now, *, joint_deg=0., command_open=75., desired_open=70., active=True):
-        actual=np.zeros(16);actual[7:13]=np.deg2rad([joint_deg]*6)
-        command=np.zeros(16);command[13]=RAW_CLOSED[1]+command_open/1000
-        desired=np.zeros(16);desired[7:13]=np.deg2rad([joint_deg]*6)
-        desired[13]=RAW_CLOSED[1]+desired_open/1000
-        return gate.update(now=now,actual=actual,command=command,desired=desired,active=active)
-
-    def test_blocks_closing_while_right_arm_moves_then_releases_after_settling(self):
-        gate=ApproachSettleGate(window_seconds=.3,speed_deg_s=4.,max_wait_seconds=2.,min_open_mm=5.)
-        self.assertTrue(self.tick(gate,0.,joint_deg=0.,command_open=40.,desired_open=60.))
-        for i in range(1,25):
-            self.assertFalse(self.tick(gate,i*.02,joint_deg=i*1.,command_open=75.,desired_open=70.))
-        self.assertTrue(gate.record()['blocked'])
-        allowed=False
-        for i in range(25,70):
-            if self.tick(gate,i*.02,joint_deg=24.,command_open=75.,desired_open=70.):
-                allowed=True;break
-        self.assertTrue(allowed)
-        self.assertTrue(gate.record()['released'])
-        self.assertTrue(self.tick(gate,70*.02,joint_deg=90.,command_open=75.,desired_open=70.))
-
-    def test_maximum_wait_releases_when_model_keeps_moving(self):
-        gate=ApproachSettleGate(window_seconds=.3,speed_deg_s=4.,max_wait_seconds=2.,min_open_mm=5.)
-        released_at=None
-        for i in range(130):
-            if self.tick(gate,i*.02,joint_deg=2.*i,command_open=75.,desired_open=70.):
-                released_at=i*.02;break
-        self.assertIsNotNone(released_at)
-        self.assertGreater(released_at,1.8);self.assertLessEqual(released_at,2.1)
-
-    def test_closed_gripper_noise_and_inactive_reset_do_not_block(self):
-        gate=ApproachSettleGate(min_open_mm=5.)
-        for i in range(10):
-            self.assertTrue(self.tick(gate,i*.02,joint_deg=i*.5,command_open=1.5,desired_open=.5))
-        gate.update(now=.22,actual=np.zeros(16),command=np.zeros(16),desired=np.zeros(16),active=False)
-        self.assertFalse(gate.record()['blocked']);self.assertFalse(gate.record()['released'])
 
 
 if __name__ == '__main__':

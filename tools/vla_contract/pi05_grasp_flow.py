@@ -13,7 +13,7 @@ from pi05_motion_handoff import load_return_wait_config
 from pi05_pregrasp_motion import (PregraspMotionGuard,checked_evidence,validate_parameters,
                                   flange_transform,MODEL)
 
-SCHEMA = 'piper_grasp_flow/1'
+SCHEMA = 'piper_grasp_flow/2'
 
 
 class GraspFlowRefused(ValueError):
@@ -23,7 +23,9 @@ class GraspFlowRefused(ValueError):
 def validate_settings(settings, calibration):
     if not isinstance(settings, dict):
         raise ValueError('抓取流程配置必须是JSON对象')
-    if settings.get('schema_version') != SCHEMA or settings.get('task_phase') != 'banana_first_pick_and_place':
+    legacy = (settings.get('schema_version') == 'piper_grasp_flow/1'
+              and not any(k in settings for k in ('progress_control','arm_sequence','closing_intent_min_chunks')))
+    if (settings.get('schema_version') != SCHEMA and not legacy) or settings.get('task_phase') != 'banana_first_pick_and_place':
         raise ValueError('抓取流程版本或任务阶段不正确')
     if settings.get('reviewed') is not True:
         raise ValueError('抓取流程配置尚未核验，模板不能用于真机执行')
@@ -73,8 +75,13 @@ def validate_settings(settings, calibration):
         validate_progress(settings['progress_control'])
         if (not sequence or not sequence['settings']['enabled'] or motion != 'parallel_guarded'
                 or gate != 'model_intent' or commit <= 0
-                or settings['transport_grip']['arm_opening_mm'] >= settings['progress_control']['preopen_mm']):
-            raise ValueError('实测进展检查需要并行双臂流程、预张开余量和模型释放窗口')
+                or 'closing_intent_min_chunks' not in settings
+                or sequence['settings'].get('place_handoff_settle',{}).get('entry_mode')!='released_model'):
+            raise ValueError('实测进展检查需要并行双臂、两个新动作块及模型释放交接')
+    if 'closing_intent_min_chunks' in settings and (
+            acquisition!='closing_intent' or type(settings['closing_intent_min_chunks']) is not int
+            or settings['closing_intent_min_chunks']!=2):
+        raise ValueError('左爪闭合意图必须由两个不同动作块确认')
     load_return_wait_config(settings)
     v = calibration['sides'][side]
     limits = {'stable_seconds': (v['contact_settle_seconds'], 5.),
@@ -83,6 +90,9 @@ def validate_settings(settings, calibration):
               'release_confirm_seconds': (.1, 2.)}
     if acquisition=='closing_intent':
         limits.update(closing_intent_travel_mm=(.5,20.),closing_intent_confirm_seconds=(.05,1.))
+        if 'progress_control' in settings:
+            limits.update(stable_seconds=(max(.5,v['contact_settle_seconds']),5.),
+                          stable_opening_span_mm=(.001,.2),closing_intent_travel_mm=(2.,3.))
     else:limits.update(approach_mm=(0.,5.),open_margin_mm=(.1,20.))
     if gate=='joint_region':limits['release_opening_delta_mm']=(.5,20.)
     for key, (lo, hi) in limits.items():
@@ -167,6 +177,8 @@ class GraspFlow:
         self.phase = 'await_closing' if self.closing_intent else 'await_open'
         self.model_peak_mm=None
         self.closing_since=None
+        self.closing_sequences=set()
+        self.closing_min_chunks=settings.get('closing_intent_min_chunks', 1)
         self.closing_start_command_mm=None
         self.closing_takeover_ready=None
         self.latched_model_effort_nm=None
@@ -240,7 +252,7 @@ class GraspFlow:
             raise ValueError('执行器位移范围与接触标定没有有效交集')
 
     def metadata(self):
-        return {'schema_version': SCHEMA, 'profile': None if self.path is None else str(self.path),
+        return {'schema_version': self.settings['schema_version'], 'profile': None if self.path is None else str(self.path),
                 'sha256': self.sha, 'side': self.side, 'task_phase': self.settings['task_phase'],
                 'contact_profile_sha256': self.settings.get('contact_profile_sha256'),
                 'acquire_gate':self.settings.get('acquire_gate','opening_window'),
@@ -257,6 +269,9 @@ class GraspFlow:
                 'acquire_speed_mm_s':self.settings.get('acquire_speed_mm_s', self.v['speed_mm_s']),
                 'absolute_opening_gate_applied':not self.closing_intent,
                 'closing_intent_requires_feasible_command':self.closing_intent,
+                'closing_intent_min_chunks':self.closing_min_chunks,
+                'closing_intent_travel_mm':self.settings.get('closing_intent_travel_mm'),
+                'closing_intent_confirm_seconds':self.settings.get('closing_intent_confirm_seconds'),
                 'retain_latched_effort_on_model_overshoot':self.retain_latched_effort,
                 'release_confirm_seconds':self.settings['release_confirm_seconds'],
                 'release_commit_seconds':self.settings.get('release_commit_seconds',0.),
@@ -305,7 +320,7 @@ class GraspFlow:
         self.outside_release_since = None
         self._phase('acquiring', now)
 
-    def step(self, desired, actual, previous, feedback, *, previous_can_mm, now, dt, model_intent=None):
+    def step(self, desired, actual, previous, feedback, *, previous_can_mm, now, dt, model_intent=None, sequence=None):
         desired, actual, previous = (np.asarray(x, dtype=float) for x in (desired, actual, previous))
         if (desired.shape != (16,) or actual.shape != (16,) or previous.shape != (16,)
                 or not all(np.isfinite(x).all() for x in (desired, actual, previous))
@@ -348,8 +363,15 @@ class GraspFlow:
             intent=(self.closing_takeover_ready
                     and self.model_peak_mm-goal>=cfg['closing_intent_travel_mm'] and wanted>=required)
             if intent:
-                if self.closing_since is None:self.closing_since=now
-                if now-self.closing_since>=cfg['closing_intent_confirm_seconds']-1e-9:
+                if self.closing_min_chunks>1 and (type(sequence) is not int or sequence<0
+                        or (self.closing_sequences and sequence<max(self.closing_sequences))):
+                    raise GraspFlowRefused('左爪闭合确认缺少有效递增动作块序号')
+                if self.closing_since is None:
+                    self.closing_since=now
+                    self.closing_sequences.clear()
+                self.closing_sequences.add(sequence)
+                if (now-self.closing_since>=cfg['closing_intent_confirm_seconds']-1e-9
+                        and len(self.closing_sequences)>=self.closing_min_chunks):
                     if wanted>v['max_effort_delta_nm']+v['deadband_nm']+1e-9:
                         raise GraspFlowRefused('模型闭合负载明显超出实测上限，拒绝接管')
                     if self.parallel:
@@ -360,7 +382,8 @@ class GraspFlow:
                     else:
                         self.latched_model_effort_nm=float(model[self.effort])
                         self._start(previous,previous_can_mm,model,now)
-            else:self.closing_since=None
+            else:
+                self.closing_since=None;self.closing_sequences.clear()
         if self.phase=='preclosing':
             if previous_can_mm<lo-.001:
                 raise GraspFlowRefused('并行闭合起点已超过核验的最大闭合量；'
@@ -375,7 +398,7 @@ class GraspFlow:
             if opening_request:
                 if self.release_since is None:self.release_since=now
                 if now-self.release_since>=cfg['release_confirm_seconds']:
-                    self.preclose_started=None;self.preclose_samples.clear();self.closing_since=None
+                    self.preclose_started=None;self.preclose_samples.clear();self.closing_since=None;self.closing_sequences.clear()
                     self.preclose_model_effort=None;self.latched_model_effort_nm=None
                     self.release_since=None;self.preclose_braking=False
                     self._phase('await_closing',now)
@@ -620,7 +643,9 @@ class GraspFlow:
             message='已到闭合终点，负载尚未确认稳定；控制仍在运行'
         if self.progress and self.phase == 'releasing':
             message='正在核对左爪实际开口与卸载'
-        return {'release_feedback_verified':self.release_verified, 'trim_active':self.trim_active,
+        return {'closing_intent_chunks':len(self.closing_sequences),
+                'closing_intent_min_chunks':self.closing_min_chunks,
+                'release_feedback_verified':self.release_verified, 'trim_active':self.trim_active,
                 'phase': self.phase, 'blocks_motion': self.blocks_motion,
                 'message':message,'command_can_mm':command,'feedback_can_mm':opening_mm,
                 'feedback_effort_nm':self.v['baseline_effort_nm']+self.v['closing_sign']*measured,

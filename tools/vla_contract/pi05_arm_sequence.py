@@ -7,11 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from pi05_pregrasp_motion import checked_evidence, flange_transform
-from pi05_release_retreat import tool_segment, retreat_distance
-
 ROOT = Path(__file__).resolve().parents[2]
-SCHEMA = 'piper_arm_sequence/2'
+SCHEMA = 'piper_arm_sequence/3'
 ROLES = ('left_wait', 'right_hold', 'left_raised', 'right_place', 'left_post', 'right_finish', 'return_left', 'return_right')
 _RANGES = {
     'capture_max_deg': (5., 25.), 'capture_rms_deg': (3., 12.),
@@ -57,7 +54,7 @@ def validate_lid_settle(cfg):
         raise ValueError('托盖交接保持时间窗口冲突')
 
 
-def validate_place_settle(cfg, *, schema='piper_place_handoff_settle/1', label='放盒'):
+def validate_place_settle(cfg, *, schema='piper_place_handoff_settle/2', label='放盒'):
     if not isinstance(cfg, dict) or cfg.get('schema_version') != schema:
         raise ValueError(label + '交接保持配置版本无效')
     region = np.asarray(cfg.get('entry_region_deg'), float)
@@ -66,26 +63,17 @@ def validate_place_settle(cfg, *, schema='piper_place_handoff_settle/1', label='
         raise ValueError(label + '交接识别区域须为六轴2～8°，不能代替指令限位')
     if cfg.get('next_arm_intent_source', 'short_horizon') not in ('short_horizon', 'chunk_end'):
         raise ValueError(label + '后的接续意图来源必须为短期预测或动作块末点')
-    if 'verify_tracking_after_hold' in cfg and (schema != 'piper_place_handoff_settle/1'
+    if 'verify_tracking_after_hold' in cfg and (schema != 'piper_place_handoff_settle/2'
             or type(cfg['verify_tracking_after_hold']) is not bool):
         raise ValueError('暂停后跟随确认开关只能用于放盒阶段，且须为布尔值')
     mode = cfg.get('entry_mode', 'reference')
-    if mode not in ('reference', 'released_retreat') or (mode != 'reference' and schema != 'piper_place_handoff_settle/1'):
-        raise ValueError('释放退出入口只适用于放盒交接')
-    if mode == 'released_retreat':
-        distance = cfg.get('release_retreat_mm')
-        if (type(distance) not in (int, float) or not math.isfinite(distance) or not 100. <= distance <= 200.
-                or cfg.get('verify_tracking_after_hold') is not True):
-            raise ValueError('放盒退出须为100～200 mm，并保留暂停后的精确跟随确认')
-        binding = cfg.get('kinematics_evidence')
-        if not isinstance(binding, dict) or set(binding) != {'path', 'sha256'}:
-            raise ValueError('放盒退出缺少正解来源摘要绑定')
-        checked_evidence(binding, 'right')
-    elif 'release_retreat_mm' in cfg or 'kinematics_evidence' in cfg:
-        raise ValueError('放盒退出参数须显式启用释放退出入口')
+    if mode not in ('reference','released_model') or (mode != 'reference' and schema != 'piper_place_handoff_settle/2'):
+        raise ValueError('模型释放交接只适用于放盒阶段')
+    if mode == 'released_model' and (cfg.get('verify_tracking_after_hold') is not True or cfg.get('enabled') is not True):
+        raise ValueError('模型释放交接须保留保持后跟随与稳定确认')
     base = {k: v for k, v in cfg.items() if k not in (
         'entry_region_deg', 'next_arm_intent_source', 'verify_tracking_after_hold',
-        'entry_mode', 'release_retreat_mm', 'kinematics_evidence')}
+        'entry_mode',)}
     base['schema_version'] = 'piper_lid_handoff_settle/1'
     validate_lid_settle(base)
 
@@ -105,11 +93,11 @@ def load_settings(settings):
         validate_lid_settle(cfg['lid_handoff_settle'])
     if 'place_handoff_settle' in cfg:
         validate_place_settle(cfg['place_handoff_settle'])
-        if cfg['place_handoff_settle'].get('entry_mode') == 'released_retreat':
+        if cfg['place_handoff_settle'].get('entry_mode') == 'released_model':
             close = settings.get('transport_grip', {}).get('post_release_hold', {}).get('empty_close', {})
             if (not settings.get('transport_grip', {}).get('post_release_hold', {}).get('enabled')
-                    or not close.get('enabled')):
-                raise ValueError('释放退出交接需要实测释放保持及空爪闭合确认')
+                    or not close.get('enabled') or close.get('target_source')!='model'):
+                raise ValueError('模型放盒需要实测释放保持及有界夹爪模型跟随配置')
     for key, schema, label in [('post_handoff_settle', 'piper_post_handoff_settle/1', '回落'),
                                 ('final_handoff_settle', 'piper_final_handoff_settle/1', '末段')]:
         if key in cfg:validate_place_settle(cfg[key], schema=schema, label=label)
@@ -210,8 +198,6 @@ class ArmSequence:
         self.waiting_for = None
         self.placement_release_confirmed = False
         self.handoff_metrics = None
-        self.release_anchor = None
-        self.release_retreat_mm = None
         self.natural_place_goal = False
 
     @staticmethod
@@ -225,36 +211,17 @@ class ArmSequence:
         return self.frozen(arm) and not (arm == 1 and self.allows_empty_close)
 
     @property
-    def release_retreat_enabled(self):
+    def model_place_enabled(self):
         cfg = self.cfg.get('place_handoff_settle', {})
-        return cfg.get('enabled', False) and cfg.get('entry_mode') == 'released_retreat'
+        return cfg.get('enabled', False) and cfg.get('entry_mode') == 'released_model'
 
     @property
     def allows_empty_close(self):
-        # 退出达标后右爪即可按模型目标空爪闭合，不再等待左臂接续意图。
-        return self.release_retreat_enabled and self.phase == 'right_place' and self.natural_place_goal
+        # 实测卸载后右爪独立响应模型，不等待关节停留或左臂接续。
+        return self.model_place_enabled and self.phase == 'right_place' and self.placement_release_confirmed
 
     def hold_indices(self, arm):
         return np.arange(7, 13) if arm == 1 and self.allows_empty_close else self.indices(arm)
-
-    def retreat_is_clear(self, actual, command):
-        return (self.release_anchor is not None and retreat_distance(self.release_anchor,
-            [tool_segment(actual[7:13]), tool_segment(command[7:13])])
-            >= self.cfg['place_handoff_settle']['release_retreat_mm'])
-
-    def guard_retreat(self, desired, command):
-        """退出达标后禁止右臂指令目标回退靠近盒体，只保持或继续增大退出距离。"""
-        result = np.asarray(desired, float).copy()
-        if not (self.release_retreat_enabled and self.phase == 'right_place' and self.natural_place_goal):
-            return result
-        if self.release_anchor is None:
-            return result
-        command = np.asarray(command, float)
-        current = retreat_distance(self.release_anchor, [tool_segment(command[7:13])])
-        proposed = retreat_distance(self.release_anchor, [tool_segment(result[7:13])])
-        if proposed < current - 1e-6:
-            result[7:13] = command[7:13]
-        return result
 
     def apply(self, value):
         result = np.asarray(value, float).copy()
@@ -293,8 +260,6 @@ class ArmSequence:
         self.placement_release_confirmed = False
         self.handoff_metrics = None
         self.nearest_error = None
-        self.release_anchor = None
-        self.release_retreat_mm = None
         self.natural_place_goal = False
         self.events.append({'from': old, 'to': phase, 'monotonic_s': now})
 
@@ -413,12 +378,13 @@ class ArmSequence:
         self.intent_since = self.intent_direction = None
         self.intent_sequences.clear()
 
-    def _handoff_intent(self, now, command, model, sequence):
+    def _handoff_intent(self, now, command, model, sequence, *, active_complete=True):
         arm = self.active_arm
         joints = slice(arm * 7, arm * 7 + 6)
         other = slice((1 - arm) * 7, (1 - arm) * 7 + 6)
         delta = model[other] - command[other]
-        if (np.max(abs(model[joints] - command[joints])) > np.deg2rad(self.cfg['handoff_remaining_deg'])
+        if ((active_complete and np.max(abs(model[joints] - command[joints]))
+                > np.deg2rad(self.cfg['handoff_remaining_deg']))
                 or np.max(abs(delta)) < np.deg2rad(self.cfg['handoff_intent_deg'])):
             self._clear_intent()
             return False
@@ -478,12 +444,12 @@ class ArmSequence:
         return True
 
     def update(self, *, now, actual, command, model, sequence, banana_phase, transport_active, handoff_model=None,
-               transport_confirmed=None, transport_released=False, transport_empty_closed=False, right_end_pose=None):
+               transport_confirmed=None, transport_released=False):
         actual, command, model = (np.asarray(v, float) for v in (actual, command, model))
         handoff_model = model if handoff_model is None else np.asarray(handoff_model, float)
         if (any(v.shape != (16,) or not np.isfinite(v).all() for v in (actual, command, model, handoff_model))
                 or not math.isfinite(now) or type(sequence) is not int or sequence < self.last_sequence
-                or type(transport_released) is not bool or type(transport_empty_closed) is not bool
+                or type(transport_released) is not bool
                 or self.last_now is not None and not 0 < now - self.last_now <= .1):
             self._fail('双臂阶段反馈周期中断、序号回退或数值无效')
         intent_source = 'short_horizon'
@@ -510,18 +476,6 @@ class ArmSequence:
         self.last_now, self.last_sequence = now, sequence
         self.actual = actual.copy()
         self.placement_release_confirmed = self.phase == 'right_place' and transport_released and not transport_active
-        if self.phase == 'right_place' and self.release_retreat_enabled:
-            end_pose = np.asarray(right_end_pose, float)
-            if (end_pose.shape != (6,) or not np.isfinite(end_pose).all()
-                    or np.max(abs(flange_transform(actual[7:13])[:3, 3] - end_pose[:3])) > 1.):
-                self._fail('放盒退出正解与新鲜右臂末端反馈不符，停止推进')
-            current = [tool_segment(actual[7:13]), tool_segment(command[7:13])]
-            if self.placement_release_confirmed:
-                if self.release_anchor is None:
-                    self.release_anchor = current
-                    self.events.append({'event': 'release_retreat_anchor', 'monotonic_s': now})
-                self.release_retreat_mm = retreat_distance(self.release_anchor, current)
-                self.handoff_metrics['release_retreat_mm'] = self.release_retreat_mm
         for arm in self.holds:
             joints = slice(arm * 7, arm * 7 + 6)
             if arm not in self.hold_actual or now - self.phase_at < .6:
@@ -592,18 +546,14 @@ class ArmSequence:
                      'left_settle': '左臂回落', 'right_final': '右臂末段'}[self.phase]
             if placing and not self.placement_release_confirmed:
                 self._fail(label + '已锁存，但右爪未保持卸载；保持双臂，停止交接')
-            if placing and self.natural_place_goal and not self.retreat_is_clear(actual, command):
-                self._fail('放盒后右臂退出距离不足，保持双臂，不闭合夹爪或交接')
             if final and transport_active:
                 self._fail(label + '已锁存，但右爪重新形成夹持；保持双臂，不放行回位')
             if now - self.pending_handoff_at > settle_cfg['max_wait_seconds']:
                 self._fail(label + '已锁存，但稳定或另一臂接续确认超时；保持双臂并保留夹爪指令')
             stable = self._stable_arrival(now, actual, command, arm, self.goal)
             intent = (self._final_stop_intent(now, command, handoff_model, sequence) if final
-                      else self._handoff_intent(now, command, handoff_model, sequence))
-            if placing and self.natural_place_goal and not transport_empty_closed:
-                self.waiting_for = 'right_empty_close'
-            if stable and intent and not (placing and self.natural_place_goal and not transport_empty_closed):
+                      else self._handoff_intent(now, command, handoff_model, sequence, active_complete=False))
+            if stable and intent:
                 if final:
                     self.final_ready = True
                     self.pending_handoff_at = None
@@ -623,11 +573,7 @@ class ArmSequence:
             self.waiting_for = 'right_gripper_unload'
             self._clear_intent()
             return None
-        if self.phase == 'right_place' and self.release_retreat_enabled:
-            if self.release_retreat_mm is None or self.release_retreat_mm < settle_cfg['release_retreat_mm']:
-                self.waiting_for = 'right_release_retreat'
-                self._clear_intent()
-                return None
+        if self.phase == 'right_place' and self.model_place_enabled:
             # 用这次释放后的自然停留指令作为待确认目标，不驱动右臂追历史示教角度。
             self.goal, self.goal_at, self.goal_role = command[7:13].copy(), now, 'right_place'
             self.goal_source = None
@@ -730,8 +676,8 @@ class ArmSequence:
                 'handoff_entry_chunks': self.pending_entry_chunks,
                 'waiting_for': self.waiting_for,
                 'placement_release_confirmed': self.placement_release_confirmed,
-                'place_entry_mode': 'released_retreat' if self.release_retreat_enabled else 'reference',
-                'release_retreat_mm': self.release_retreat_mm,
+                'place_entry_mode': 'released_model' if self.model_place_enabled else 'reference',
+                'model_empty_close_allowed': self.allows_empty_close,
                 'natural_place_goal': self.natural_place_goal,
                 'handoff_metrics': self.handoff_metrics,
                 'handoff_intent_chunks': len(self.intent_sequences),

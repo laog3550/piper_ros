@@ -52,7 +52,7 @@ class TimedTests(unittest.TestCase):
                 if progress_case:self.gripper_seen=clock.elapsed-.001
             def get_end_pose(self):
                 pose=np.r_[flange_transform(np.deg2rad([self.angles[j] for j in range(1,7)]))[:3,3],0.,0.,0.]
-                if bad_kinematics or empty_close_fault=='kinematics' and self.index==1:pose[0]+=5.
+                if bad_kinematics:pose[0]+=5.
                 return pose
             def process(self,frame):raise AssertionError('测试不读取真实 CAN')
             def receive(self,timeout=0):
@@ -94,7 +94,7 @@ class TimedTests(unittest.TestCase):
                                 for e in status.get('transport_grip',{}).get('transitions',[]))
                             if status.get('arm_sequence',{}).get('phase') in ('right_place','left_settle') and released:
                                 self.gripper=goal;self.gripper_effort_nm=.1 if goal>.010 else -.05
-                                if natural_placement and status.get('transport_grip',{}).get('phase')=='empty_closing':
+                                if natural_placement and status.get('transport_grip',{}).get('phase')=='post_release_follow':
                                     if empty_close_fault=='contact':self.gripper=.01;self.gripper_effort_nm=-.3
                                     elif empty_close_fault=='stall':self.gripper=.006;self.gripper_effort_nm=-.05
                                 if late_left_handoff and goal<.002:
@@ -110,29 +110,19 @@ class TimedTests(unittest.TestCase):
                                 self.gripper_effort_nm=0. if transport_contraction=='loss' else -.4
             def target(self,values):
                 controller.Session.target(self,values);self.angles.update(values)
-                if progress_case=='unstable' and self.index==1:
-                    status=output/'grasp_flow_state.json'
-                    if status.exists() and json.loads(status.read_text()).get('arm_sequence',{}).get('phase')=='right_lift':
-                        self.angles[1]=values[1]+(1.4 if self.tx_count['0x159']%2 else -1.4)
                 if post_release_boundary_noise and self.index==1:
                     path=output/'grasp_flow_state.json'
                     status=json.loads(path.read_text()) if path.exists() else {}
                     stage=status.get('arm_sequence',{})
                     if stage.get('phase')=='right_place' and not stage.get('handoff_pending'):
                         self.angles[6]=values[6]-2.5
-                if empty_close_fault=='clearance' and self.index==1:
-                    path=output/'grasp_flow_state.json'
-                    status=json.loads(path.read_text()) if path.exists() else {}
-                    if (status.get('transport_grip',{}).get('phase')=='empty_closing'
-                            and status.get('arm_sequence',{}).get('phase')=='right_place'):
-                        self.angles[1]=values[1]-15.
         class Lease:
             def __init__(self,port):pass
             def acquire(self):pass
             def release(self):pass
         def packet():
             nonlocal sequence,return_locked_since,return_resume_started,box_started_at,box_locked_since,box_releasing
-            nonlocal wide_since,refresh_seconds
+            nonlocal wide_since
             sequence+=1
             state=np.concatenate([np.r_[np.deg2rad(list(a.angles.values())),a.gripper] for a in arms])
             if measured:state=np.r_[state,[-.25,-.25]]
@@ -172,8 +162,6 @@ class TimedTests(unittest.TestCase):
                     actions[:,7]=state[7]+.3
             if transport_grip:
                 progress=json.loads(flow_status.read_text()) if flow_status.exists() else {}
-                if progress_case=='near_close':
-                    refresh_seconds=.14 if progress.get('arm_sequence',{}).get('phase')=='right_lift' else .3
                 if progress.get('phase')=='released' and box_started_at is None:box_started_at=clock.elapsed
                 ready_to_close=box_started_at is not None and clock.elapsed-box_started_at>=.5
                 carrying=progress.get('transport_grip',{}).get('active',False)
@@ -189,19 +177,11 @@ class TimedTests(unittest.TestCase):
                             opening=.099;ready_to_close=False
                         elif clock.elapsed-wide_since<3.3:
                             opening=.072;ready_to_close=True
-                    elif not progress.get('right_approach_gate',{}).get('preopened'):
+                    elif progress_case=='right_stuck':
                         opening=.070;ready_to_close=False
                 if transport_contraction and ready_to_close and not carrying and not box_releasing:opening=.004
                 actions[:,13]=opening+RAW_CLOSED[1]
                 actions[:,15]=.1 if box_releasing or not ready_to_close or (carrying and sequence%2) else -.4
-                if (progress_case=='near_close' and not carrying
-                        and progress.get('arm_sequence',{}).get('phase')=='right_lift'
-                        and progress.get('right_approach_gate',{}).get('preopened')
-                        and not progress['right_approach_gate']['released']):
-                    # 模拟模型在开口被保持时反复从中间开口起步，后两点明确预测闭合。
-                    actions[:2,13]=.038+RAW_CLOSED[1]
-                    actions[2:,13]=.009+RAW_CLOSED[1]
-                    actions[:,15]=-.4
                 if not support_hold:actions[:,7]=state[7]+.015
             if support_goal:
                 # 近端预测不断被噪声刷新，远端预测则是稳定停留平台。
@@ -231,7 +211,7 @@ class TimedTests(unittest.TestCase):
                         arm,goal=active
                         actions[:,arm*7:arm*7+6]=0.
                         noise=.035 if stage in ('left_retract','right_lift') else .01
-                        if progress_case and stage=='right_lift' and progress_case!='unstable':noise=.001
+                        if progress_case and stage=='right_lift':noise=.001
                         actions[:,arm*7]=goal+(noise if sequence%2 else -noise)
                         if post_final_jitter and stage in ('left_settle','right_final'):
                             offset=np.deg2rad(7.8 if sequence%2 else 8.2)
@@ -265,7 +245,7 @@ class TimedTests(unittest.TestCase):
                                     # 复现真机动作块刷新：近端重复当前张开，远端才给出闭爪。
                                     actions[:4,13]=.060+RAW_CLOSED[1];actions[:4,15]=-.05
                                     actions[4,13]=.030+RAW_CLOSED[1];actions[4,15]=-.10
-                            if not grip.get('empty_closed',False):
+                            if not opened or clock.elapsed - grip['release_hold_verified_at_monotonic'] < 1.:
                                 actions[:,:6]=state[:6]
                     if stage=='both_return' or progress.get('arm_sequence',{}).get('final_work_reference_reached'):
                         actions[:,:6]=0.;actions[:,7:13]=0.
@@ -358,6 +338,8 @@ class TimedTests(unittest.TestCase):
                     from test_pi05_pregrasp_motion import parameters
                     cfg.update(acquire_motion_mode='parallel_guarded',parallel_motion=parameters())
                 if progress_case:
+                    cfg.update(closing_intent_min_chunks=2,closing_intent_travel_mm=3.,
+                               closing_intent_confirm_seconds=.05,stable_seconds=.5)
                     cfg['progress_control']=json.loads((controller.ROOT/'config/pi05_grasp_flow_banana_box.gripper.v1.json').read_text())['progress_control']
                 cfg['resume_timeout_seconds']=.5
                 flow_path=Path(directory)/'grasp_flow.json';flow_path.write_text(json.dumps(cfg))
@@ -624,40 +606,34 @@ class TimedTests(unittest.TestCase):
             return self.transport_case(**options)
 
     def test_progress_entire_sequence_and_release_verified(self):
-        code,result,rows,_=self.natural_placement_case(progress_case='normal',near_term_open=True)
+        code,result,rows,_=self.natural_placement_case(progress_case='normal')
         self.assertEqual(code,0,result.get('error'))
         self.assertTrue(result['sequence_completed'])
         self.assertTrue(all(r['grasp_flow']['release_feedback_verified'] for r in rows
             if r['grasp_flow']['arm_sequence']['phase']!='left_banana'))
-        first=next(r for r in rows if r['grasp_flow']['right_approach_gate']['released'])
-        self.assertTrue(first['grasp_flow']['right_approach_gate']['preopened'])
-        self.assertGreaterEqual(first['gripper_feedback'][1]['position_m'],.05)
+        first=next(r for r in rows if r['grasp_flow'].get('right_grasp',{}).get('model_closing_intent'))
+        self.assertTrue(first['grasp_flow']['right_grasp']['measured_open_ready'])
+        self.assertLess(first['grasp_flow']['transport_grip']['peak_opening_mm'],50.)
+        self.assertGreaterEqual(first['grasp_flow']['closing_intent_chunks'],2)
+        self.assertTrue(first['grasp_flow']['transport_grip']['contact_monitoring'])
 
     def test_progress_wide_adjust_before_real_grasp(self):
         code,result,rows,_=self.natural_placement_case(progress_case='wide_adjust')
         self.assertEqual(code,0,result.get('error'))
         self.assertTrue(result['sequence_completed'])
         wide=[r for r in rows if r['grasp_flow']['arm_sequence']['phase']=='right_lift'
-              and r['grasp_flow']['right_approach_gate']['model_opening_mm']==72.]
+              and r['grasp_flow'].get('right_grasp',{}).get('model_opening_mm')==72.]
         self.assertGreater(wide[-1]['motion_elapsed_s']-wide[0]['motion_elapsed_s'],2.)
-        self.assertTrue(all(r['grasp_flow']['right_approach_gate']['blocked_seconds']==0
-                            and not r['grasp_flow']['right_approach_gate']['released'] for r in wide))
-        self.assertGreater(wide[0]['gripper_feedback'][1]['position_m'],.09)
+        self.assertFalse(any(r['grasp_flow']['transport_grip']['contact_confirmed'] for r in wide))
+        # 接近时已经回调，按 99 mm 预测平台的实测值核对峰值。
+        plateau=[r['gripper_feedback'][1]['position_m'] for r in rows
+                 if r['grasp_flow'].get('right_grasp',{}).get('model_opening_mm')==99.]
+        self.assertAlmostEqual(max(plateau),.099,places=3)
+        self.assertLess(wide[0]['gripper_feedback'][1]['position_m'],max(plateau))
         self.assertAlmostEqual(wide[-1]['gripper_command'][1]['position_m'],.072,places=3)
 
-    def test_progress_near_close_uses_current_command_then_finishes(self):
-        code,result,rows,_=self.natural_placement_case(progress_case='near_close')
-        self.assertEqual(code,0,result.get('error'))
-        first=next(r for r in rows if r['grasp_flow']['right_approach_gate']['released'])
-        gate=first['grasp_flow']['right_approach_gate']
-        self.assertEqual(gate['near_close_chunks'],2)
-        self.assertGreater(gate['model_opening_mm'],25.)
-        self.assertGreater(first['gripper_command'][1]['position_m'],.025)
-        self.assertTrue(result['sequence_completed'])
-
-    def test_progress_refuses_stuck_grippers_and_unsteady_grasp(self):
-        for case,reason in [('left_stuck','左爪未实测释放'),('right_stuck','右爪张开停滞'),
-                            ('unstable','右臂接近未稳定')]:
+    def test_progress_refuses_stuck_grippers(self):
+        for case,reason in [('left_stuck','左爪未实测释放'),('right_stuck','右爪张开停滞')]:
             with self.subTest(case=case):
                 code,result,rows,_=self.natural_placement_case(progress_case=case)
                 self.assertEqual(code,1,case)
@@ -667,43 +643,41 @@ class TimedTests(unittest.TestCase):
 
     def test_progress_open_predictions_do_not_create_fixed_close(self):
         code,result,rows,_=self.natural_placement_case(progress_case='keep_open')
-        self.assertEqual(code,1)
-        self.assertIn('无实测进展',result['error'])
-        self.assertEqual(result['transport_grip_final']['phase'],'released_hold')
-        self.assertFalse(any(r['grasp_flow'].get('transport_grip',{}).get('phase')=='empty_closing'
-                             for r in rows))
+        self.assertEqual(code,0,result.get('error'))
+        self.assertTrue(result['sequence_completed'])
+        self.assertIn('left_settle',{r['grasp_flow']['arm_sequence']['phase'] for r in rows})
 
-    def test_release_retreat_closes_from_model_before_left_intent_then_resumes_only_left(self):
+    def test_model_release_closes_from_model_before_left_intent_then_resumes_only_left(self):
         code,result,rows,arms=self.natural_placement_case()
         self.assertEqual(code,0,result.get('error'))
         self.assertEqual(result['arm_sequence_final']['phase'],'returned')
-        closing=[r for r in rows if r['grasp_flow'].get('transport_grip',{}).get('phase')=='empty_closing']
-        closed=[r for r in rows if r['grasp_flow'].get('transport_grip',{}).get('phase')=='empty_closed']
-        self.assertGreater(len(closing),10);self.assertTrue(closed)
+        closing=[r for r in rows if r['grasp_flow'].get('transport_grip',{}).get('phase')=='post_release_follow']
+        self.assertGreater(len(closing),10)
         first_close=closing[0]
         self.assertFalse(first_close['grasp_flow']['arm_sequence']['handoff_pending'])
         self.assertLess(first_close['grasp_flow']['arm_sequence']['handoff_metrics']['next_arm_intent_deg'],8.)
-        self.assertGreaterEqual(first_close['grasp_flow']['arm_sequence']['release_retreat_mm'],100.)
-        latched={row['grasp_flow']['transport_grip']['empty_close_target_effort_nm'] for row in closing}
-        self.assertEqual(len(latched),1)
+        self.assertTrue(first_close['grasp_flow']['arm_sequence']['placement_release_confirmed'])
+        verified=next(r for r in rows if r['grasp_flow']['arm_sequence']['placement_release_confirmed'])
+        xyz=lambda r:flange_transform(np.array(r['actual'][7:13]))[:3,3]
+        self.assertLess(np.linalg.norm(xyz(first_close)-xyz(verified)),100.)
+        self.assertNotIn('release_retreat_mm',first_close['grasp_flow']['arm_sequence'])
         for row in closing:
+            target = row['grasp_flow']['transport_grip']
+            self.assertAlmostEqual(target['empty_close_target_opening_mm'],
+                                   gripper_command_counts(row['chunk_desired'][13], 1) / 1000)
+            self.assertAlmostEqual(target['empty_close_target_effort_nm'], row['chunk_desired'][15])
             self.assertAlmostEqual(row['desired'][15],row['grasp_flow']['transport_grip']['empty_close_target_effort_nm'])
             self.assertAlmostEqual(row['gripper_command'][1]['target_measured_effort_nm'],row['applied'][15])
-        before_clear=[r for r in rows if r['grasp_flow']['arm_sequence']['waiting_for']=='right_release_retreat']
-        self.assertTrue(before_clear)
-        self.assertTrue(all(r['gripper_command'][1]['feedback_control_frozen'] for r in before_clear))
         pending=next(r for r in rows if r['grasp_flow']['arm_sequence']['phase']=='right_place'
                      and r['grasp_flow']['arm_sequence']['handoff_pending'])
-        self.assertGreaterEqual(pending['grasp_flow']['arm_sequence']['release_retreat_mm'],100.)
-        self.assertLess(closed[0]['motion_elapsed_s'],pending['motion_elapsed_s'])
+        self.assertTrue(pending['grasp_flow']['arm_sequence']['natural_place_goal'])
         first_lower=next(r for r in rows if r['grasp_flow']['arm_sequence']['phase']=='left_settle')
-        self.assertTrue(first_lower['grasp_flow']['transport_grip']['empty_closed'])
-        self.assertAlmostEqual(first_lower['gripper_command'][1]['position_m'],.0014)
         selected=[r for r in rows if pending['motion_elapsed_s']<=r['motion_elapsed_s']<first_lower['motion_elapsed_s']]
         for r in selected:
             np.testing.assert_array_equal(r['applied'][7:13],pending['applied'][7:13])
             np.testing.assert_array_equal(r['applied'][:6],pending['applied'][:6])
         for r in closing:
+            if r['grasp_flow']['arm_sequence']['phase'] != 'right_place':continue
             self.assertFalse(r['gripper_command'][1]['feedback_control_frozen'])
             self.assertLessEqual(r['gripper_command'][1]['effort_nm'],.2)
         lower=[r for r in rows if r['grasp_flow']['arm_sequence']['phase']=='left_settle']
@@ -714,36 +688,31 @@ class TimedTests(unittest.TestCase):
         # 检查假CAN真实编码，不能只检查JSON状态。
         payloads=[payload for cid,payload in arms[1].frames if cid==0x159]
         for index,r in enumerate(rows):
-            if r['grasp_flow'].get('transport_grip',{}).get('phase') in ('empty_closing','empty_closed'):
+            if r['grasp_flow'].get('transport_grip',{}).get('phase') in ('post_release_follow','post_release_parked'):
                 self.assertLessEqual(int.from_bytes(payloads[index][4:6],'big'),200)
         with patch('sys.stdout',new_callable=io.StringIO):
             code,short,_,_=self.natural_placement_case(duration=closing[0]['motion_elapsed_s']+.005)
-        self.assertEqual(code,1);self.assertIn('空爪闭合尚未实测确认',short['error'])
+        self.assertEqual(code,0,short.get('error'))
 
-    def test_release_retreat_empty_close_latches_model_horizon_when_near_term_refreshes_open(self):
-        code,result,rows,_=self.natural_placement_case(near_term_open=True)
+    def test_distant_closed_prediction_cannot_start_closing(self):
+        code,result,rows,_=self.natural_placement_case(near_term_open=True,progress_case='normal')
         self.assertEqual(code,0,result.get('error'))
-        closing=[r for r in rows if r['grasp_flow'].get('transport_grip',{}).get('phase')=='empty_closing']
-        closed=[r for r in rows if r['grasp_flow'].get('transport_grip',{}).get('phase')=='empty_closed']
-        self.assertGreater(len(closing),10);self.assertTrue(closed)
-        self.assertTrue(any(r['grasp_flow']['transport_grip']['model_command_can_mm']>10.
-            for r in rows if r['grasp_flow'].get('transport_grip',{}).get('phase')=='empty_closing'))
-        targets={r['grasp_flow']['transport_grip']['empty_close_target_opening_mm'] for r in closing}
-        self.assertEqual(len(targets),1);self.assertLessEqual(next(iter(targets)),2.)
-        positions=[gripper_command_counts(r['applied'][13],1)/1000 for r in closing]
-        self.assertTrue(all(b<=a+1e-9 for a,b in zip(positions,positions[1:])))
-        clear=[r['grasp_flow']['arm_sequence']['release_retreat_mm'] for r in rows
-               if r['grasp_flow']['arm_sequence'].get('natural_place_goal')]
-        self.assertGreaterEqual(min(clear),100.)
+        following = [r for r in rows if r['grasp_flow']['arm_sequence']['phase']=='right_place'
+                     and r['grasp_flow']['transport_grip']['phase']=='post_release_follow']
+        self.assertTrue(following)
+        for row in following:
+            self.assertAlmostEqual(row['grasp_flow']['transport_grip']['empty_close_target_opening_mm'],
+                                   gripper_command_counts(row['chunk_desired'][13], 1)/1000)
 
-    def test_release_retreat_cannot_resume_left_on_contact_stall_or_bad_right_pose(self):
-        for fault,reason in [('contact','空爪闭合带载停滞'),('stall','空爪闭合未实测完成'),
-                             ('clearance','退出或关节保持条件消失'),
-                             ('kinematics','正解与新鲜右臂末端反馈')]:
+    def test_model_release_hands_off_with_incomplete_closure(self):
+        for fault in ('contact', 'stall'):
             with self.subTest(fault=fault):
                 code,result,rows,_=self.natural_placement_case(empty_close_fault=fault)
-                self.assertEqual(code,1);self.assertIn(reason,result['error'])
-                self.assertNotIn('left_settle',{r['grasp_flow']['arm_sequence']['phase'] for r in rows})
+                self.assertEqual(code,0,result.get('error'))
+                self.assertTrue(result['sequence_completed'])
+                handoff=next(r for r in rows if r['grasp_flow']['arm_sequence']['phase']=='left_settle')
+                self.assertGreater(handoff['gripper_feedback'][1]['position_m'],.002)
+                self.assertTrue(handoff['gripper_command'][1]['feedback_control_frozen'])
 
     def test_loaded_contraction_continues_without_review_and_full_task_still_hands_off(self):
         code,result,rows,arms=self.natural_placement_case(transport_contraction='loaded')

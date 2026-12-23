@@ -16,7 +16,7 @@ from pi05_chunk_guard import RAW_CLOSED
 from pi05_flow_progress import FlowProgress, feedback_time, validate_progress
 from pi05_grasp_flow import GraspFlow
 from pi05_gripper_control import MeasuredEffortControl
-from pi05_transport_grip import ApproachSettleGate, TransportGripHold
+from pi05_transport_grip import grasp_intent, limit_grasp_opening, TransportGripHold
 
 ROOT = Path(__file__).resolve().parents[2]
 CFG = json.loads((ROOT/'config/pi05_grasp_flow_banana_box.gripper.v1.json').read_text())
@@ -36,22 +36,24 @@ def feedback(t, mm, effort=.1):
 
 
 class ProgressTests(unittest.TestCase):
+    def test_profile_versions_and_required_safeguards(self):
+        for override in [{'schema_version':'piper_grasp_flow/1'}, {'closing_intent_min_chunks':1},
+                         {'stable_seconds':.4}, {'stable_opening_span_mm':.3},
+                         {'progress_control':dict(PARAMS,preopen_mm=50)}]:
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                GraspFlow({**CFG,**override},CAL)
+        for override in [{'arm_opening_mm':4.}, {'arm_opening_mm':50.},
+                         {'schema_version':'piper_transport_grip/1'},
+                         {'stable_seconds':.3}, {'stable_opening_span_mm':.5}]:
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                TransportGripHold({**CFG['transport_grip'],**override},closing_sign=-1)
+
     def test_finite_bounded_options_and_sources(self):
         for key in PARAMS:
             for value in [0, True, None, float('nan'), 10000]:
                 with self.assertRaises(ValueError):validate_progress({**PARAMS,key:value})
         for sample in (feedback(.9,1),feedback(1.01,1),dict(feedback(1,1),status=65)):
             with self.assertRaises(ValueError):feedback_time(sample,1.)
-
-    def test_closed_start_never_squeezes_or_rearms_after_opening(self):
-        for i,phase in enumerate(['left_banana','right_lift']):
-            p=FlowProgress(PARAMS)
-            def apply(mm):return p.guard_start(state(mm),state(2),state(2),phase,'await_closing','await_open')
-            target,held=apply(0)
-            self.assertEqual(held,i)
-            self.assertEqual(target[6+i*7],state(2)[6+i*7])
-            self.assertIsNone(apply(10)[1])
-            self.assertIsNone(apply(0)[1])
 
     def test_both_sides_stop_on_persistent_errors_only(self):
         for side in [0,1]:
@@ -67,44 +69,67 @@ class ProgressTests(unittest.TestCase):
             for n in range(30):
                 p._gripper(side,n*.02,feedback(n*.02,5+n),state(70),True)
 
-    def test_no_timer_release_after_mid_window_motion(self):
-        gate=ApproachSettleGate(preopen_mm=50)
-        for n in range(31):
-            a=state(70)
-            if n==23:a[7]=np.deg2rad(1.8)
-            self.assertFalse(gate.update(now=n*.02,actual=a,command=state(70),desired=state(1),active=True))
-        self.assertTrue(gate.update(now=.81,actual=state(70),command=state(70),desired=state(1),active=True))
-        gate.update(now=.83,actual=state(12),command=state(10),desired=state(70),active=True)
-        self.assertFalse(gate.released)
+    def test_grasp_monitor_needs_measured_opening_and_adjacent_predictions_only(self):
+        cfg=CFG['transport_grip']
+        actions=np.tile(state(35),(16,1))
+        actions[2]=state(1.)
+        def intent(peak):
+            return grasp_intent(actions,.24,state(1.),peak,cfg,-1)
+        self.assertFalse(intent(35))
+        actions[3]=state(1.)
+        self.assertFalse(intent(4.9))
+        self.assertTrue(intent(5.))
+        self.assertTrue(intent(35))
+        actions[2,15]=.1
+        self.assertFalse(intent(35))
 
-    def test_gate_requires_configured_closing_sign(self):
-        gate=ApproachSettleGate(preopen_mm=50,closing_sign=1)
-        for n in range(55):
-            target=state(1)
-            if n>=32:target[15]=.3
-            gate.update(now=n*.02,actual=state(70),command=state(70),desired=target,active=True)
-            if n<32:self.assertIsNone(gate.hold_at)
-        self.assertTrue(gate.released)
+    def test_opening_overshoot_and_single_frame_noise_do_not_modify_arm(self):
+        def adjust(wanted,goal,confirmed):
+            v=state(wanted);v[7:13]=np.arange(6)*.1
+            out=limit_grasp_opening(v,state(40),state(goal),peak_mm=40,
+                                    intent=confirmed,travel_mm=3)
+            np.testing.assert_array_equal(v[7:13],out[7:13])
+            return round((out[13]-RAW_CLOSED[1])*1000,3)
+        self.assertEqual(adjust(104,72,False),72)
+        self.assertEqual(adjust(35,1,False),40)
+        self.assertEqual(adjust(35,1,True),35)
 
-    def test_approach_corrects_overshoot_without_arming_close(self):
-        gate=ApproachSettleGate(preopen_mm=50)
-        def apply(t,opening,issued,wanted,intent):
-            desired=state(wanted)
-            ok=gate.update(now=t,actual=state(opening),command=state(issued),
-                           desired=desired,model=state(intent),active=True)
-            if not ok:return issued
-            return round((gate.limit_opening(desired)[13]-RAW_CLOSED[1])*1000,3)
-        self.assertEqual(apply(0,43,55,106,74),74)
-        for i in range(1,120):
-            self.assertEqual(apply(i*.02,99.4,100,40,72),72)
-            self.assertIsNone(gate.blocked_since)
-            self.assertFalse(gate.released)
-        self.assertEqual(apply(2.40,72,72,19,43),72)
-        self.assertIsNone(gate.blocked_since)
-        self.assertEqual(apply(2.42,72,72,19,19),72)
-        self.assertEqual(gate.blocked_since,2.42)
-        self.assertEqual(apply(2.44,72,72,10,65),65)
-        self.assertIsNone(gate.blocked_since)
+    def test_empty_close_drive_at_lead_limit(self):
+        grip = TransportGripHold(CFG['transport_grip'], closing_sign=-1)
+        raw = state(43.5)[13]
+        grip.empty_close_target = (3., -.138)
+        self.assertFalse(grip.at_empty_close_lead_limit(raw, .0485))
+        grip.phase = 'post_release_follow'
+        self.assertTrue(grip.at_empty_close_lead_limit(raw, .0485))
+        self.assertFalse(grip.at_empty_close_lead_limit(raw, .047))
+        for target in [(50., -.138), (3., .1), (3., 0.)]:
+            grip.empty_close_target = target
+            self.assertFalse(grip.at_empty_close_lead_limit(raw, .0485))
+        for measured, keep in [(-.182, True), (-.25, False)]:
+            control = MeasuredEffortControl([1., 1.], [-1, -1])
+            control.outputs[1] = .18
+            payload, record = control.command(raw, 1, target_effort_nm=-.138,
+                actual_effort_nm=measured, actual_position_m=.0485, status=64,
+                effort_cap_nm=.2, maintain_close_drive=True)
+            drive = int.from_bytes(payload[4:6], 'big')
+            self.assertEqual(record['empty_close_drive_held'], keep)
+            if keep:
+                self.assertEqual(drive, 180)
+            else:
+                self.assertLess(drive, 180)
+
+    def test_right_drive_recovers_from_low_history_with_slew_and_rebases(self):
+        c=MeasuredEffortControl([1.,1.],[-1,-1])
+        c.outputs[1]=.365;c.errors[1]=4.
+        for i in range(16):
+            before=c.outputs[1]
+            _,r=c.command(.055,1,now=1+i*.02,status=64,actual_position_m=.0047,
+                target_effort_nm=.1,actual_effort_nm=.5,rebase_on_change=True,start_opening=i<15)
+            self.assertTrue(r['pi_rebased'])
+            self.assertLessEqual(abs(c.outputs[1]-before),.020001)
+            if i<15:self.assertGreater(c.outputs[1],before)
+        self.assertFalse(r['opening_start_control'])
+        self.assertEqual(c.outputs[0],1.)
 
     def test_progress_ignores_waiting_reason_and_small_noise(self):
         p=FlowProgress(PARAMS)
@@ -120,42 +145,24 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(p.record['reset_reason'],'gripper')
         with self.assertRaisesRegex(ValueError,'无实测进展'):check(14,6)
 
-    def test_near_close_requires_independent_chunks_and_respects_reopening(self):
-        gate=ApproachSettleGate(preopen_mm=50)
-        def tick(n,seq,mm=38,indices=(4,5),sign=-1):
-            actions=np.tile(state(mm),(16,1))
-            for j in indices:
-                actions[j]=state(12)
-                actions[j,15]=sign*.35
-            gate.update(now=n*.02,actual=state(51),command=state(50),desired=state(mm),
-                        model=state(mm),active=True,actions=actions,elapsed=.24,sequence=seq)
-        for n in range(19):tick(n,1)
-        self.assertFalse(gate.grasp_requested)
-        tick(19,2,indices=(5,))
-        tick(20,3,indices=(6,7))
-        tick(21,4,sign=1)
-        tick(22,5)
-        tick(23,7)
-        self.assertFalse(gate.grasp_requested)
-        tick(24,8)
-        self.assertIsNotNone(gate.hold_at)
-        tick(25,9,mm=72)
-        self.assertIsNone(gate.hold_at)
-        self.assertFalse(gate.released)
-        for n in range(26,60):
-            tick(n,10+(n-26)//5,mm=38 if n%5<4 else 23)
-        self.assertTrue(gate.released)
-
-    def test_forecast_cannot_force_close_moving_arm(self):
-        gate=ApproachSettleGate(preopen_mm=50)
-        actions=np.tile(state(10),(16,1))
-        with self.assertRaisesRegex(ValueError,'右臂接近未稳定'):
-            for n in range(120):
-                desired=state(39)
-                desired[7]=.08 if n%2 else 0.
-                gate.update(now=n*.02,actual=state(51),command=state(50),desired=desired,
-                            active=True,actions=actions,elapsed=.24,sequence=n//6)
-                self.assertFalse(gate.released)
+    def test_left_needs_continuous_direction_load_and_new_chunk(self):
+        f=GraspFlow(CFG,CAL)
+        f.configure(initial_can_positions=[.002,.002],excursion_mm=100,speed_limit_mm_s=452)
+        def step(i,mm,torque,seq):
+            v=state(mm);v[14]=torque;t=1.+i*.02
+            f.step(v,v,state(55),[feedback(t,55,0.),{}],previous_can_mm=55.,now=t,dt=.02,sequence=seq)
+        step(0,55,-.5,0)
+        for i in range(1,6):step(i,52,-.5,1)
+        self.assertEqual(f.phase,'await_closing')
+        step(6,52,.2,2)
+        step(7,52,-.1,3)
+        step(8,52.5,-.5,4)
+        self.assertFalse(f.closing_sequences)
+        for i in range(9,12):step(i,52,-.5,5)
+        self.assertEqual(f.phase,'await_closing')
+        step(12,52,-.5,6)
+        self.assertEqual(f.phase,'preclosing')
+        self.assertEqual(len(f.closing_sequences),2)
 
     def test_unload_requires_fresh_sustained_feedback(self):
         f=GraspFlow(CFG,CAL)
@@ -194,16 +201,6 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(r['pi_rebased'],rebase)
             self.assertLessEqual(abs(before-c.outputs[1]),.020001)
             self.assertLessEqual(r['effort_nm'],1.)
-
-    def test_no_synthetic_model_close_or_single_outlier(self):
-        g=TransportGripHold(CFG['transport_grip'],closing_sign=-1)
-        g.target=state(60)
-        actions=np.tile(state(60),(16,1));actions[10]=state(.6)
-        np.testing.assert_array_equal(g.model_empty_goal(actions),g.target[g.indices])
-        actions[11]=state(.7);actions[11,15]=.2
-        np.testing.assert_array_equal(g.model_empty_goal(actions),g.target[g.indices])
-        actions[11,15]=-.2
-        np.testing.assert_array_equal(g.model_empty_goal(actions),actions[10,g.indices])
 
 
 class SchedulingTests(unittest.TestCase):

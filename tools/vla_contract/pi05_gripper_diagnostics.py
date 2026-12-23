@@ -10,8 +10,10 @@ def right_box_opening(trajectory):
     report = {
         '说明': '仅诊断右爪首次张开时的大偏差停滞，不判定机械故障，不调整驱动。',
         'min_gap_mm': gap_mm, 'max_span_mm': span_mm, 'window_s': window_ns / 1e9,
-        'samples': 0, 'first_stall': None, 'first_50mm_command': None,
-        'first_50mm_feedback_s': None,
+        'schema_version':'piper_right_box_opening/2', 'arm_opening_mm':5.,
+        'peak_feedback_mm':None, 'first_model_close_s':None, 'first_contact_monitor_s':None,
+        'samples':0, 'opening_start_cycles':0, 'first_stall': None, 'first_open_command': None,
+        'first_open_feedback_s': None,
     }
     previous = last_source = None
     window = deque()
@@ -43,12 +45,17 @@ def right_box_opening(trajectory):
             previous = None
         last_source = source
         report['samples'] += 1
-        if target >= 50 and report['first_50mm_command'] is None:
-            report['first_50mm_command'] = dict(time_s=now, command_mm=target,
+        report['peak_feedback_mm'] = max(report['peak_feedback_mm'] or 0.,opening)
+        report['opening_start_cycles'] += int(bool(command.get('opening_start_control')))
+        if report['first_model_close_s'] is None and (flow.get('right_grasp') or {}).get('model_closing_intent'):
+            report['first_model_close_s'] = now
+        if report['first_contact_monitor_s'] is None and grip.get('contact_monitoring'):
+            report['first_contact_monitor_s'] = now
+        if target >= report['arm_opening_mm'] and report['first_open_command'] is None:
+            report['first_open_command'] = dict(time_s=now, command_mm=target,
                 feedback_mm=opening, drive_nm=command['effort_nm'])
-        if opening >= 50:
-            report['first_50mm_feedback_s'] = now
-            break
+        if opening >= report['arm_opening_mm'] and report['first_open_feedback_s'] is None:
+            report['first_open_feedback_s'] = now
         if previous is None or min(previous, target) - opening < gap_mm:
             window.clear()
         elif report['first_stall'] is None:
@@ -74,6 +81,23 @@ def summarize_coordination(trajectory, metadata):
         'position_group_usage': '仅按开口误差不超过 1 mm 分组，检查位置接近目标时的力矩差异',
         'sides': {},
     }
+    report['schema_version']='piper_gripper_coordination/2'
+    events={}
+    for row in trajectory:
+        flow=row.get('grasp_flow') or {}
+        grip=flow.get('transport_grip') or {}
+        phase=grip.get('phase')
+        if phase in ('settling','holding','released_hold','post_release_follow','post_release_parked','empty_closing','empty_closed'):
+            events.setdefault(phase,row['motion_elapsed_s'])
+        if flow.get('phase')=='preclosing' and 'left_preclose' not in events:
+            events['left_preclose']=row['motion_elapsed_s']
+            events['left_intent_chunks']=flow.get('closing_intent_chunks')
+        if (flow.get('arm_sequence') or {}).get('phase')=='left_settle':
+            events.setdefault('left_settle',row['motion_elapsed_s'])
+    if events:
+        report['task_events']=events
+        if 'empty_closing' in events and 'released_hold' in events:
+            report['release_to_empty_close_s']=events['empty_closing']-events['released_hold']
     caps = metadata['effort_nm']
     for index, side in enumerate(('left', 'right')):
         records = [row['gripper_command'][index] for row in trajectory if row.get('gripper_command')]

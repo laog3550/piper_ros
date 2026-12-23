@@ -8,7 +8,7 @@ from pi05_chunk_guard import gripper_command_counts
 
 
 def validate_progress(cfg):
-    limits = {'preopen_mm': (30., 65.), 'no_progress_seconds': (5., 15.),
+    limits = {'no_progress_seconds': (5., 15.),
               'trim_speed_mm_s': (.03, .15), 'unload_timeout_seconds': (1., 2.)}
     if not isinstance(cfg, dict) or set(cfg) != set(limits):
         raise ValueError('双臂进展检查配置字段错误')
@@ -38,7 +38,6 @@ class FlowProgress:
         self.samples = [deque(), deque()]
         self.direction = [0, 0]
         self.last_source = [None, None]
-        self.started_open = [False, False]
         self.record = {}
 
     def _gripper(self, i, now, fb, command, active):
@@ -100,18 +99,3 @@ class FlowProgress:
         if seconds >= self.timeout and banana.phase not in ('preclosing','acquiring','await_fresh'):
             raise ValueError(f'阶段 {phase} 连续 {seconds:.2f} s 无实测进展，等待 {waiting}，'
                              f'左爪 {banana.phase}，右爪 {grip.phase}，停止推进')
-
-    def guard_start(self, desired, command, actual, phase, banana, grip):
-        """首次预张开之前，空闭合区内保持上次指令，不反复压紧机械止点。"""
-        for i, active in enumerate((phase == 'left_banana' and banana == 'await_closing',
-                                    phase == 'right_lift' and grip == 'await_open')):
-            if not active or self.started_open[i]:
-                continue
-            pos = 7*i + 6
-            if max(gripper_command_counts(v[pos], i) for v in (desired, command, actual)) >= 5000:
-                self.started_open[i] = True
-                continue
-            desired = desired.copy()
-            desired[[pos,14+i]] = command[[pos,14+i]]
-            return desired, i
-        return desired, None

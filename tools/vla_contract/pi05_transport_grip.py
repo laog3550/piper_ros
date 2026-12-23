@@ -7,18 +7,18 @@ import numpy as np
 from pi05_chunk_guard import RAW_CLOSED, gripper_command_counts
 from pi05_action_interpolation import ACTION_PERIOD_SECONDS
 
-SCHEMA = 'piper_transport_grip/1'
+SCHEMA = 'piper_transport_grip/2'
 _ACQUISITION_RANGES = {'confirm_seconds': (.04, .2), 'effort_nm': (.2, .8),
                        'max_opening_mm': (5., 20.), 'opening_span_mm': (.2, 1.),
                        'min_closing_gap_mm': (.2, 1.), 'max_closing_gap_mm': (1., 2.),
                        'settle_timeout_seconds': (1., 3.)}
 _RANGES = {
-    'arm_opening_mm': (3., 50.),
+    'arm_opening_mm': (5., 5.),
     'closing_travel_mm': (1., 20.),
     'min_contact_opening_mm': (1., 10.),
     'contact_effort_nm': (.05, 1.),
-    'stable_seconds': (.2, 2.),
-    'stable_opening_span_mm': (.1, 1.),
+    'stable_seconds': (.4, 2.),
+    'stable_opening_span_mm': (.1, .4),
     'closing_command_margin_mm': (0., 1.),
     'release_opening_delta_mm': (2., 20.),
     'release_effort_nm': (0., .1),
@@ -93,8 +93,8 @@ def validate_settings(settings):
             raise ValueError('放盒后实测释放确认时限须为1～3秒')
         close = released.get('empty_close')
         if close is not None:
-            ranges = {'opening_mm': (.2, 1.), 'speed_mm_s': (10., 100.),
-                      'effort_cap_nm': (.1, .3), 'timeout_seconds': (2., 3.)}
+            ranges = {'opening_mm': (.2, 1.), 'speed_mm_s': (10., 50.),
+                      'effort_cap_nm': (.1, .2), 'timeout_seconds': (2., 3.)}
             required = {'schema_version', 'enabled', *ranges}
             if (not isinstance(close, dict) or required - set(close) or set(close) - required - {'target_source'}
                     or close.get('schema_version') != 'piper_empty_close/1' or type(close.get('enabled')) is not bool
@@ -106,190 +106,36 @@ def validate_settings(settings):
                     raise ValueError('放盒后空爪闭合参数无效：' + name)
             if close['opening_mm'] >= settings['min_contact_opening_mm'] or not released['enabled']:
                 raise ValueError('空爪闭合须小于原空闭合排除开口，且需先验证释放')
-            if 100. / close['speed_mm_s'] + settings['stable_seconds'] >= close['timeout_seconds']:
+            if close.get('target_source') != 'model' and 100. / close['speed_mm_s'] + settings['stable_seconds'] >= close['timeout_seconds']:
                 raise ValueError('空爪闭合时限不足以覆盖最大开口行程和原稳定确认时间')
     return dict(settings)
 
 
-class ApproachSettleGate:
-    """右臂到达夹取位置前暂缓夹爪闭合，避免机械臂仍在运动时错位夹到盒壁边缘。
+def grasp_intent(actions, elapsed, model, peak_mm, settings, sign):
+    """按当前闭合方向与相邻预测检查单点噪声，绝不等待关节停稳或下发未来点。"""
+    ceiling = peak_mm - settings['closing_travel_mm']
+    def closing(point):
+        return (gripper_command_counts(point[13], 1)/1000 <= ceiling and sign*point[15] > 0)
+    if peak_mm < settings['arm_opening_mm'] or not closing(model):
+        return False
+    # 第一个预测点在 0.1 s；只检查当前插值段附近的相邻预测。
+    index = min(len(actions)-1, int(elapsed/ACTION_PERIOD_SECONDS))
+    return any(closing(actions[i]) and closing(actions[i+1])
+               for i in range(max(0,index-2), min(index+1,len(actions)-1)))
 
-    模型在接近阶段的夹爪闭合指令先被暂缓；右臂关节实测与目标在窗口内均稳定后放行。
-    启用实测预张开时，未稳超时拒绝；旧配置保留原计时放行。
-    """
-    def __init__(self, *, window_seconds=.3, speed_deg_s=4., max_wait_seconds=2., min_open_mm=5.,
-                 preopen_mm=None, travel_mm=3., closing_sign=-1):
-        values = (window_seconds, speed_deg_s, max_wait_seconds, min_open_mm, travel_mm)
-        if preopen_mm is not None:
-            values += (preopen_mm,)
-        if (not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in values)
-                or type(closing_sign) is not int or closing_sign not in (-1, 1)
-                or (preopen_mm is not None and preopen_mm <= min_open_mm)):
-            raise ValueError('右臂夹取稳定门禁参数无效')
-        self.closing_sign = closing_sign
-        self.window_seconds = float(window_seconds)
-        self.speed_deg_s = float(speed_deg_s)
-        self.max_wait_seconds = float(max_wait_seconds)
-        self.min_open_mm = float(min_open_mm)
-        self.preopen_mm = preopen_mm
-        self.travel_mm = travel_mm
-        self.history = deque()
-        self.reset()
 
-    def reset(self):
-        self.history.clear()
-        self.preopened = False
-        self.released_at = self.hold_at = None
-        self.blocked_since = None
-        self.released = False
-        self.blocked = False
-        self.actual_span_deg = self.desired_span_deg = None
-        self.intent_mm = self.adjusted_opening_mm = None
-        self.grasp_requested = False
-        self.forecast_sequence = self.forecast_time = None
-        self.forecast_count = 0
-        self.last_now = None
-
-    def update(self, *, now, actual, command, desired, active, model=None,
-               actions=None, elapsed=None, sequence=None):
-        actual, command, desired = (np.asarray(v, float) for v in (actual, command, desired))
-        if (actual.shape != (16,) or command.shape != (16,) or desired.shape != (16,)
-                or not all(np.isfinite(v).all() for v in (actual, command, desired))
-                or not math.isfinite(now)):
-            raise ValueError('右臂夹取稳定门禁需要有限16维状态')
-        if not active:
-            self.reset()
-            return True
-        if self.preopen_mm is not None:
-            return self._verified(now,actual,command,desired,desired if model is None else model,
-                                  actions,elapsed,sequence)
-        self.last_now = now
-        self.history.append((now, actual[7:13].copy(), desired[7:13].copy()))
-        while len(self.history) > 2 and self.history[1][0] <= now - self.window_seconds:
-            self.history.popleft()
-        desired_mm = gripper_command_counts(desired[13], 1) / 1000
-        command_mm = gripper_command_counts(command[13], 1) / 1000
-        closing = desired_mm < command_mm - .05 and command_mm >= self.min_open_mm
-        settled = False
-        if now - self.history[0][0] >= self.window_seconds - 1e-9:
-            self.actual_span_deg = float(np.max(abs(np.rad2deg(actual[7:13] - self.history[0][1]))))
-            self.desired_span_deg = float(np.max(abs(np.rad2deg(desired[7:13] - self.history[0][2]))))
-            settled = (self.actual_span_deg <= self.speed_deg_s * self.window_seconds
-                       and self.desired_span_deg <= self.speed_deg_s * self.window_seconds)
-        if self.released:
-            self.blocked = False
-            return True
-        if closing and self.blocked_since is None:
-            self.blocked_since = now
-        if closing and (settled or (self.blocked_since is not None
-                and now - self.blocked_since >= self.max_wait_seconds - 1e-9)):
-            self.released_at = now
-            self.released = True
-            self.blocked = False
-            return True
-        self.blocked = bool(closing and self.blocked_since is not None)
-        return not self.blocked
-
-    def _near_close(self, now, actions, elapsed, sequence):
-        """相邻两块各有连续两个近期闭合点，仅用于判断意图，不下发未来点。"""
-        if actions is None:
-            return False
-        if (type(sequence) is not int or sequence < 0 or np.shape(actions) != (16,16)
-                or not 0 <= elapsed < 16*ACTION_PERIOD_SECONDS):
-            raise ValueError('右爪接近预测缺少有效动作块或时间')
-        start = int(elapsed / ACTION_PERIOD_SECONDS + 1e-9)
-        near = actions[start:start+4]
-        closing = ((near[:,13] - RAW_CLOSED[1] <= self.preopen_mm / 2000)
-                   & (self.closing_sign * near[:,15] >= .15))
-        pair = bool(np.any(closing[1:] & closing[:-1]))
-        if self.forecast_time is not None and now-self.forecast_time > self.window_seconds:
-            self.forecast_count = 0
-        if sequence != self.forecast_sequence:
-            if self.forecast_sequence is not None and sequence != self.forecast_sequence+1:
-                self.forecast_count = 0
-            self.forecast_sequence = sequence
-            self.forecast_time = now
-            self.forecast_count = min(2,self.forecast_count+1) if pair else 0
-        return self.forecast_count >= 2 and pair
-
-    def _verified(self, now, actual, command, desired, model, actions, elapsed, sequence):
-        # 首次夹取使用实测开口。闭合意图取未过渡模型，避免保持偏置吞掉意图。
-        opening, issued, wanted, intent = (
-            gripper_command_counts(v[13], 1)/1000 for v in (actual, command, desired, model))
-        if self.released and intent >= self.preopen_mm and intent-issued >= self.travel_mm:
-            self.reset()
-        self.intent_mm = intent
-        self.adjusted_opening_mm = None
-        if not self.preopened and opening >= self.preopen_mm:
-            self.preopened = True
-            self.history.clear()
-        self.last_now = now
-        self.history.append((now, actual[7:13].copy(), command[7:13].copy(), desired[7:13].copy()))
-        while len(self.history) > 2 and self.history[1][0] <= now-self.window_seconds:
-            self.history.popleft()
-        full = now-self.history[0][0] >= self.window_seconds-1e-9
-        tracking = np.max(abs(np.rad2deg(actual[7:13]-command[7:13])))
-        if self.hold_at is not None and tracking > 3.:
-            raise TransportGripRefused('右臂待夹持期间跟随偏差过大，停止推进')
-        if self.released:
-            if self.hold_at is not None and now-self.released_at >= self.max_wait_seconds:
-                raise TransportGripRefused('右爪闭合后未及时建立有效接触，停止推进')
-            return True
-        # 开爪时跨块速度偏置可能把约 75 mm 的目标推到 100 mm。
-        # 只保留朝模型目标的过渡分量，实测预张开后允许在大开口区回调。
-        # 不借此提前进入夹取区，也不把轻微负力矩当成抓取请求。
-        self.blocked = wanted < issued and issued >= self.min_open_mm
-        if wanted > issued and wanted > intent:
-            self.adjusted_opening_mm = max(issued, intent)
-        elif (self.blocked and self.preopened and opening >= self.preopen_mm
-              and issued > intent >= self.preopen_mm):
-            self.adjusted_opening_mm = max(wanted, intent)
-            self.blocked = False
-        forecast = self.preopened and self._near_close(now,actions,elapsed,sequence)
-        close_intent = intent <= self.preopen_mm/2 or (forecast and intent < self.preopen_mm)
-        self.grasp_requested = bool(self.preopened and close_intent
-                                    and intent <= issued-self.travel_mm
-                                    and self.closing_sign * model[15] > 0)
-        if not self.grasp_requested:
-            self.blocked_since = self.hold_at = None
-            self.actual_span_deg = self.desired_span_deg = None
-            return not self.blocked
-        if self.blocked_since is None:
-            self.blocked_since = now
-        if now-self.blocked_since >= self.max_wait_seconds:
-            raise TransportGripRefused('右臂接近未稳定，停止推进，不强制闭爪')
-        if full:
-            self.actual_span_deg, issued_span, self.desired_span_deg = (
-                float(np.max(np.rad2deg(np.ptp([s[i] for s in self.history],axis=0)))) for i in (1,2,3))
-            # 只在模型已要求明显闭合并且接近已减速时短暂固定关节。不主动追示教点。
-            if (self.hold_at is None and tracking <= 2.
-                    and max(self.actual_span_deg,issued_span,self.desired_span_deg) <= 3.):
-                self.hold_at = now
-            if (self.hold_at is not None and now-self.hold_at >= self.window_seconds-1e-9
-                    and tracking <= 2. and opening >= self.preopen_mm
-                    and max(self.actual_span_deg,issued_span) <= self.speed_deg_s*self.window_seconds):
-                self.released_at = now
-                self.released = True
-                self.blocked = False
-        return not self.blocked
-
-    def limit_opening(self, desired):
-        if self.adjusted_opening_mm is None:
-            return desired
-        result = desired.copy()
-        result[13] = RAW_CLOSED[1] + self.adjusted_opening_mm/1000
-        return result
-
-    def record(self):
-        return {'released': self.released, 'blocked': self.blocked, 'preopened':self.preopened,
-                'model_opening_mm':self.intent_mm, 'grasp_requested':self.grasp_requested,
-                'near_close_chunks':self.forecast_count,
-                'adjusted_opening_mm':self.adjusted_opening_mm,
-                'approach_joints_held':self.hold_at is not None,
-                'blocked_seconds': 0. if self.blocked_since is None or self.last_now is None
-                else max(0., (self.released_at or self.last_now) - self.blocked_since),
-                'actual_span_deg': self.actual_span_deg,
-                'desired_span_deg': self.desired_span_deg}
+def limit_grasp_opening(desired, command, model, *, peak_mm, intent, travel_mm, closing_sign=-1):
+    """限制跨块开爪过冲；孤立的明显闭合跳点不带动夹爪。"""
+    issued, wanted, predicted = (gripper_command_counts(v[13],1)/1000 for v in (command,desired,model))
+    adjusted = desired
+    if wanted > issued and wanted > predicted:
+        adjusted = desired.copy()
+        adjusted[13] = RAW_CLOSED[1] + max(issued,predicted)/1000
+    elif (not intent and wanted < issued and predicted <= peak_mm-travel_mm
+          and predicted <= issued-travel_mm and closing_sign*model[15] > 0):
+        adjusted = desired.copy()
+        adjusted[[13,15]] = command[[13,15]]
+    return adjusted
 
 
 class TransportGripHold:
@@ -346,13 +192,13 @@ class TransportGripHold:
         self.empty_close_goal = None
         self.empty_close_target = None
         self.empty_close_samples = deque()
-        self.empty_close_motion = deque()
+        self.contact_monitoring = False
         self.minimum_held_opening_mm = None
         self.contraction_accepted = False
 
     @property
     def active(self):
-        return self.phase in ('settling', 'holding', 'released_hold', 'empty_closed', 'fault')
+        return self.phase in ('settling', 'holding', 'released_hold', 'post_release_parked', 'empty_closed', 'fault')
 
     @property
     def empty_closed(self):
@@ -365,9 +211,19 @@ class TransportGripHold:
 
     @property
     def empty_effort_cap_nm(self):
-        if self.phase in ('empty_closing', 'empty_closed'):
+        if self.phase in ('post_release_follow', 'post_release_parked', 'empty_closing', 'empty_closed'):
             return self.settings['post_release_hold']['empty_close']['effort_cap_nm']
         return None
+
+    def at_empty_close_lead_limit(self, raw_position, measured_m):
+        """空爪仍有明确闭合需求，且已发开口到达反馈领先限制。"""
+        if self.phase != 'post_release_follow':
+            return False
+        target_mm, effort = self.empty_close_target
+        issued_mm = gripper_command_counts(raw_position, self.arm) / 1000
+        lead_mm = self.settings['post_release_hold']['empty_close']['speed_mm_s'] * .1
+        return (target_mm < issued_mm and self.sign * effort > self.settings['release_effort_nm']
+                and measured_m * 1000 - issued_mm >= lead_mm - .001)
 
     @property
     def blocks_handoff(self):
@@ -380,7 +236,7 @@ class TransportGripHold:
     @property
     def release_completed(self):
         # 曾执行释放、实测确实张开且窗口已结束、当前已卸载；不声称识别盒体支撑。
-        if self.phase in ('released_hold', 'empty_closing', 'empty_closed'):
+        if self.phase in ('released_hold', 'post_release_follow', 'post_release_parked', 'empty_closing', 'empty_closed'):
             return self.release_hold_verified_at is not None
         return (self.release_at is not None and self.phase in ('await_open', 'await_contact')
                 and self.release_opening_observed
@@ -396,25 +252,14 @@ class TransportGripHold:
                 and self.sign * self.feedback_effort_nm <= cfg['contact_effort_nm']
                 and abs(self.feedback_opening_mm - target_mm) <= cfg['slip_opening_delta_mm'])
 
-    def model_empty_goal(self, actions):
-        """至少相邻两步同意空闭合，过滤单点异常。无意图时返回已发开口。"""
-        previous = None
-        for step in actions:
-            opening = gripper_command_counts(step[self.pos], self.arm)/1000
-            if opening < self.settings['min_contact_opening_mm'] and self.sign*step[self.effort] >= 0:
-                if previous is not None:
-                    return previous
-                previous = step[self.indices]
-            else:
-                previous = None
-        return self.target[self.indices].copy()
-
     def _set_empty_close_goal(self, command, command_mm, target, cycle_dt):
         speed = self.settings['post_release_hold']['empty_close']['speed_mm_s']
         travel = speed * cycle_dt
-        # 空爪闭合只允许向更小开口运动：模型目标按块刷新时短暂变大也不能把已闭合指令拉回去。
-        # 只允许位置指令领先实际开口最多 100 ms 的行程。反馈停滞时不累积闭合行程。
-        opening = min(command_mm, max(target[0], command_mm - travel, self.feedback_opening_mm - speed*.1))
+        # 目标按当前插值刷新。两方向均限速，并约束指令相对反馈的领先量。
+        if target[0] > command_mm and self.closes_from_model:
+            opening = max(command_mm, min(target[0], command_mm + travel, self.feedback_opening_mm + speed*.1))
+        else:
+            opening = min(command_mm, max(target[0], command_mm - travel, self.feedback_opening_mm - speed*.1))
         self.empty_close_goal = command.copy()
         self.empty_close_goal[self.pos] = RAW_CLOSED[self.arm] + opening / 1000
         self.empty_close_goal[self.effort] = target[1]
@@ -444,7 +289,7 @@ class TransportGripHold:
         raise TransportGripRefused(reason)
 
     def update(self, *, now, command, feedback, model, sequence, allow_release=True, allow_acquisition_hold=True,
-               hold_after_release=False, close_after_release=False, model_close_target=None,
+               hold_after_release=False, close_after_release=False,
                allow_contact=True):
         command = np.asarray(command, dtype=float)
         model = np.asarray(model, dtype=float)
@@ -493,23 +338,34 @@ class TransportGripHold:
         command_mm = gripper_command_counts(command[self.pos], self.arm) / 1000
         if self.phase == 'fault':
             raise TransportGripRefused(self.reason)
-        if close_after_release and self.phase not in ('released_hold', 'empty_closing', 'empty_closed'):
+        if close_after_release and self.phase not in ('released_hold', 'post_release_follow', 'post_release_parked', 'empty_closing', 'empty_closed'):
             self._refuse('尚未实测释放，拒绝放盒后的空爪闭合', now)
         close = cfg.get('post_release_hold', {}).get('empty_close', {})
         use_model = self.closes_from_model
         fixed_target = (close.get('opening_mm'), self.sign * cfg['release_effort_nm'])
-        close_target = self.empty_close_target if self.phase in ('empty_closing', 'empty_closed') and self.empty_close_target is not None else fixed_target
-        if close_after_release and use_model and self.phase == 'released_hold':
-            # 一次锁存进入空爪闭合时的模型闭爪目标；后续动作块刷新不得改写已下发的闭合计划。
-            target = np.asarray(model_close_target, float)
-            if target.shape != (2,) or not np.isfinite(target).all():
-                self._refuse('空爪闭合缺少有效模型位置与力矩', now)
-            model_opening = gripper_command_counts(target[0], self.arm) / 1000
-            # 预测仍张开或力矩方向明确相反时继续保持释放，不合成固定闭爪目标。
-            if model_opening >= cfg['min_contact_opening_mm'] or self.sign * float(target[1]) < 0:
-                close_after_release = False
+        close_target = (model_mm, float(model[self.effort])) if use_model else fixed_target
+        if use_model and ((self.phase == 'released_hold' and close_after_release)
+                          or self.phase in ('post_release_follow', 'post_release_parked')):
+            if self.release_hold_verified_at is None or not source_valid:
+                self._refuse('放盒后模型跟随缺少实测释放确认或新鲜反馈', now)
+            if close_after_release:
+                starting = self.phase != 'post_release_follow'
+                self.empty_close_target = close_target
+                self._set_empty_close_goal(command, command_mm, close_target, cycle_dt)
+                if starting:
+                    self._phase('post_release_follow', now)
+                    return 'post_release_follow_started'
+            elif self.release_hold_allowed:
+                if self.phase != 'post_release_parked':
+                    self.target = command.copy()
+                    self._phase('post_release_parked', now)
             else:
-                close_target = (model_opening, float(target[1]))
+                self.peak_opening_mm = opening
+                self.samples.clear()
+                self.acquisition_samples.clear()
+                self._phase('await_open', now)
+                return 'release_hold_resumed'
+            return None
         if self.phase in ('empty_closing', 'empty_closed'):
             if not self.release_hold_allowed:
                 if self.phase == 'empty_closing':
@@ -529,26 +385,12 @@ class TransportGripHold:
                 return None
             self.target = command.copy()
             if not close_after_release:
-                self._refuse('空爪闭合期间退出或关节保持条件消失，停止推进', now)
+                self._refuse('空爪闭合期间释放或阶段条件消失，停止推进', now)
             if not source_valid:
                 self._refuse('空爪闭合缺少新鲜原始反馈时间戳', now)
-            # 正常空爪闭合在0.2 N·m限额下也可能出现超过接触门槛的驱动负载；
-            # 开口停滞且有负载时停止，仅凭这两项不能区分外物、摩擦和驱动受限。
-            self.empty_close_motion.append((now, opening))
-            while len(self.empty_close_motion) > 2 and self.empty_close_motion[1][0] <= now - cfg['slip_confirm_seconds']:
-                self.empty_close_motion.popleft()
-            stalled = (opening >= cfg['min_contact_opening_mm'] and load > cfg['contact_effort_nm']
-                       and now - self.empty_close_motion[0][0] >= cfg['slip_confirm_seconds'] - 1e-9
-                       and np.ptp([value for _, value in self.empty_close_motion]) <= cfg['stable_opening_span_mm'])
-            if stalled:
-                self._refuse(f'空爪闭合带载停滞，停止推进，不建立新的夹持。'
-                             f'指令 {command_mm:.3f} mm，实测 {opening:.3f} mm，'
-                             f'反馈 {effort:.3f} N·m，驱动上限 {close["effort_cap_nm"]:.3f} N·m', now)
-            if use_model:
-                target_reached = max(command_mm, close_target[0]) < cfg['min_contact_opening_mm']
-            else:
-                target_reached = (abs(command_mm - close_target[0]) <= .0011
-                                  and abs(command[self.effort] - close_target[1]) <= .001)
+            self.empty_close_target = close_target
+            target_reached = (abs(command_mm - close_target[0]) <= .0011
+                              and abs(command[self.effort] - close_target[1]) <= .001)
             reached = (0 <= opening < cfg['min_contact_opening_mm']
                        and abs(effort) <= cfg['contact_effort_nm'] and target_reached)
             if reached and source_new:
@@ -561,8 +403,7 @@ class TransportGripHold:
                     and np.ptp([v for _, v in self.empty_close_samples]) <= cfg['stable_opening_span_mm']):
                 self._phase('empty_closed', now)
                 return 'empty_closed'
-            if now - self.empty_close_started >= close['timeout_seconds']:
-                self._refuse('放盒后空爪闭合未实测完成，保持双臂并停止推进', now)
+            # 已按用户要求删除空爪闭合实测超时门禁：未闭合不再停止推进或阻塞交接。
             self._set_empty_close_goal(command, command_mm, close_target, cycle_dt)
             return None
         if self.phase in ('releasing', 'release_finishing') and self.release_hold_allowed:
@@ -599,14 +440,13 @@ class TransportGripHold:
                 self._phase('await_open', now)
                 return 'release_hold_resumed'
             clear = self._release_feedback_clear(self.target)
-            if close_after_release and (not use_model or close_target[0] < command_mm):
+            if close_after_release:
                 if not close.get('enabled') or not clear or self.release_hold_verified_at is None:
                     self._refuse('放盒后空爪闭合缺少释放确认或有效配置', now)
-                if use_model and not source_valid:
-                    self._refuse('空爪闭合缺少新鲜原始反馈时间戳', now)
                 self.empty_close_target = close_target
                 self.empty_close_started = now
-                self.empty_close_samples.clear();self.empty_close_motion.clear();self.lost_since = None
+                self.empty_close_samples.clear()
+                self.lost_since = None
                 self._set_empty_close_goal(command, command_mm, close_target, cycle_dt)
                 self._phase('empty_closing', now)
                 return 'empty_close_started'
@@ -664,16 +504,16 @@ class TransportGripHold:
             self.release_sequences.clear()
             return 'release_finishing' if self.phase == 'release_finishing' else 'released'
         if self.phase in ('await_open', 'await_contact'):
-            if not allow_contact:
-                self.peak_opening_mm = max(self.peak_opening_mm, opening)
-                self.samples.clear()
-                self.acquisition_samples.clear()
-                return None
             self.peak_opening_mm = max(self.peak_opening_mm, opening)
             if self.phase == 'await_open':
                 if opening < cfg['arm_opening_mm']:
                     return None
                 self._phase('await_contact', now)
+            self.contact_monitoring = bool(allow_contact)
+            if not self.contact_monitoring:
+                self.samples.clear()
+                self.acquisition_samples.clear()
+                return None
             eligible = (opening >= cfg['min_contact_opening_mm']
                         and load >= cfg['contact_effort_nm']
                         and self.sign * command[self.effort] >= cfg['contact_effort_nm']
@@ -773,7 +613,7 @@ class TransportGripHold:
         result = np.asarray(value, dtype=float).copy()
         if result.ndim not in (1, 2) or result.shape[-1] != 16 or not np.isfinite(result).all():
             raise ValueError('搬运夹持目标维度或数值无效')
-        goal = (self.target if self.active else self.empty_close_goal if self.phase == 'empty_closing'
+        goal = (self.target if self.active else self.empty_close_goal if self.phase in ('post_release_follow', 'empty_closing')
                 else self.release_goal if self.phase in ('releasing', 'release_finishing') else None)
         if goal is not None:
             indices = self.held_indices if self.active else self.indices
@@ -782,6 +622,9 @@ class TransportGripHold:
 
     def record(self):
         return {'phase': self.phase, 'side': 'right', 'active': self.active,
+                'peak_opening_mm':self.peak_opening_mm,
+                'measured_open_ready':self.peak_opening_mm >= self.settings['arm_opening_mm'],
+                'contact_monitoring':self.contact_monitoring and self.phase=='await_contact',
                 'contact_confirmed': self.confirmed, 'joints_held': self.joints_held,
                 'blocks_handoff': self.blocks_handoff,
                 'release_completed': self.release_completed,
@@ -819,4 +662,4 @@ class TransportGripHold:
         return {**self.settings, 'closing_sign': self.sign,
                 'held_indices': self.indices.tolist(),
                 'acquisition_held_indices': self.all_indices.tolist(),
-                '说明': '右夹爪小开口强接触可先固定已下发指令并暂停右臂验证；正式夹稳前不放行搬运。夹稳后保持夹爪、关节继续模型。释放先完成已确认的开爪/卸载目标及实测释放，之后才冻结最后已发指令；释放中只接受模型继续张开的位置，下一右臂阶段平滑恢复模型。失稳停止，不增加力矩上限。'}
+                '说明': '右夹爪小开口强接触可先固定已下发指令并暂停右臂验证；正式夹稳前不放行搬运。夹稳后保持夹爪、关节继续模型。实测松盒后可按模型空闭合，不等待手臂位移或左臂接续。失稳停止，不增加力矩上限。'}
